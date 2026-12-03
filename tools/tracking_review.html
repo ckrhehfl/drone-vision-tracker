@@ -1,0 +1,121 @@
+<!doctype html>
+<html lang="ko">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>추적 영상 검토</title>
+<style>
+  body { max-width: 960px; margin: 24px auto; padding: 0 16px; font: 1rem/1.5 system-ui, sans-serif; color: #182235 }
+  h1 { font-size: 1.5rem } #stage { position: relative; width: fit-content; max-width: 100%; background: #111 }
+  video { display: block; max-width: 100%; max-height: 68vh }
+  #box { position: absolute; pointer-events: none; box-sizing: border-box; border: 3px solid #45ff85; box-shadow: 0 0 0 1px #112; }
+  .actions { display: flex; align-items: center; gap: .55rem; flex-wrap: wrap; margin: .7rem 0 }
+  input, button { font: inherit; padding: .3rem .55rem } input[type=number] { width: 6rem }
+  #warning { color: #9e3812 } output { font-variant-numeric: tabular-nums }
+</style>
+<h1>추적 영상 검토</h1>
+<p id="warning" role="alert"></p>
+<p>__COVERAGE__</p>
+<div id="stage"><video id="video" src="__VIDEO__" controls playsinline preload="auto"></video><div id="box" hidden></div></div>
+<p><output id="status" aria-live="off">영상 여는 중…</output></p>
+<div class="actions">
+  <button id="lost" type="button">다음 미검출 구간</button>
+  <button id="found" type="button">다음 박스 구간</button>
+  <label><input type="checkbox" id="overlay" checked> 추적 박스 표시</label>
+</div>
+<form class="actions" id="seek">
+  <label>측정 시각(초) <input id="seconds" type="number" min="0" step="any" required></label>
+  <button>해당 장면으로 이동</button><output id="notice" aria-live="polite"></output>
+</form>
+<script>
+"use strict";
+const fps = __FPS__;
+const frames = [
+/* FRAME DATA */
+];
+const el = id => document.getElementById(id);
+el("warning").textContent = __WARNING_JSON__;
+const video = el("video"), box = el("box");
+const runs = {lost: [], found: []};
+let lastState, current = -1;
+for (const [slot, , , detection] of frames) {
+  if (detection === false || detection === 0) continue;
+  const state = detection === null ? "lost" : "found";
+  if (state !== lastState) runs[state].push(slot);
+  lastState = state;
+}
+function lowerBound(rows, value, key) {
+  let lo = 0, hi = rows.length;
+  while (lo < hi) {
+    const mid = Math.floor((lo + hi) / 2);
+    if (key(rows[mid]) < value) lo = mid + 1; else hi = mid;
+  }
+  return lo;
+}
+function draw(slot) {
+  if (!video.videoWidth) return;
+  if (!video.requestVideoFrameCallback && !video.paused) {
+    box.hidden = true;
+    el("status").textContent = "이 브라우저에서는 일시정지하면 해당 프레임의 박스를 볼 수 있습니다.";
+    return;
+  }
+  current = Math.min(slot, Math.max(0, Math.round(video.duration * fps) - 1));
+  const i = lowerBound(frames, current, r => r[0]);
+  const row = frames[i];
+  box.hidden = true;
+  if (!row || row[0] !== current) {
+    el("status").textContent = "이 재생 시각에 연결된 새 카메라 프레임이 없습니다.";
+    return;
+  }
+  const [, id, time, detection] = row;
+  const label = detection === 0 ? "측정 기록 누락" : detection === false ? "추적 미처리" : detection === null ? "미검출" : "박스 검출";
+  el("status").textContent = "프레임 " + id + " · 측정 " + time.toFixed(3) + "초 · " + label;
+  if (detection && el("overlay").checked) {
+    const [x1,y1,x2,y2] = detection;
+    box.style.left = 100*x1/video.videoWidth + "%";
+    box.style.top = 100*y1/video.videoHeight + "%";
+    box.style.width = 100*(x2-x1)/video.videoWidth + "%";
+    box.style.height = 100*(y2-y1)/video.videoHeight + "%";
+    box.hidden = false;
+  }
+}
+function seekFrame(slot) {
+  video.pause();
+  video.currentTime = (slot + 0.5) / fps;
+}
+for (const name of ["lost", "found"]) el(name).onclick = () => {
+  const playhead = Math.floor(video.currentTime * fps + 1e-7);
+  const list = runs[name], i = lowerBound(list, playhead + 1, v => v);
+  el("notice").textContent = i < list.length ? "" : "이후에 해당 구간이 없습니다.";
+  if (i < list.length) seekFrame(list[i]);
+};
+el("seek").onsubmit = event => {
+  event.preventDefault();
+  const t = el("seconds").valueAsNumber;
+  const last = frames.length ? frames[frames.length-1][2] : 0;
+  if (!frames.length || t < 0 || t > Math.max(last, Number(last.toFixed(3)))) {
+    el("notice").textContent = "저장된 영상 범위 밖입니다.";
+    return;
+  }
+  const i = Math.min(frames.length - 1, lowerBound(frames, t, r => r[2]));
+  el("notice").textContent = "입력 시각과 가장 가까운 저장 프레임입니다.";
+  seekFrame(frames[i > 0 && t - frames[i-1][2] < frames[i][2] - t ? i-1 : i][0]);
+};
+const drawAtTime = () => draw(Math.floor(video.currentTime * fps + 1e-7));
+el("overlay").onchange = () => draw(current);
+video.addEventListener("loadeddata", drawAtTime);
+video.addEventListener("seeked", drawAtTime);
+video.addEventListener("error", () => {
+  el("status").textContent = "이 브라우저에서 영상을 열 수 없습니다. 같은 폴더의 " + video.getAttribute("src") + "를 동영상 플레이어로 열어 주세요.";
+  box.hidden = true;
+});
+if (video.requestVideoFrameCallback) {
+  const onFrame = (_, info) => {
+    draw(Math.round(info.mediaTime * fps));
+    video.requestVideoFrameCallback(onFrame);
+  };
+  video.requestVideoFrameCallback(onFrame);
+} else {
+  for (const event of ["play", "pause", "timeupdate"]) video.addEventListener(event, drawAtTime);
+}
+</script>
+</html>
