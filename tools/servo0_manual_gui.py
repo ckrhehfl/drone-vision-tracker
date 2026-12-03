@@ -59,10 +59,26 @@ def angle_to_ticks(angle):
     return LEFT_TICKS - (angle * (LEFT_TICKS - RIGHT_TICKS) + 90) // 180
 
 
+def windows_dialog_focused(window):
+    from ctypes import windll
+    from ctypes.wintypes import HWND, UINT
+
+    api = windll.user32
+    api.GetFocus.restype = api.GetForegroundWindow.restype = HWND
+    api.GetAncestor.argtypes, api.GetAncestor.restype = (HWND, UINT), HWND
+    root = api.GetAncestor(window.winfo_id(), 2)  # GA_ROOT includes Tk's native wrapper.
+    return bool(
+        root and api.GetForegroundWindow() == root and api.GetAncestor(api.GetFocus(), 2) == root
+    )
+
+
 def ask_initial_integer(title, prompt, *, parent, minvalue, maxvalue, cancel_request):
     from tkinter import simpledialog, ttk
 
     class InitialValueDialog(simpledialog.Dialog):
+        seen_windows_focus = False
+        focus_timer = None
+
         def body(self, master):
             # Tk may already report focus back inside the modal by the next idle callback.
             def focus_out(widget, detail):
@@ -71,6 +87,9 @@ def ask_initial_integer(title, prompt, *, parent, minvalue, maxvalue, cancel_req
 
             self.tk.call("bind", self, "<FocusOut>", self.register(focus_out) + " %W %d")
             self.bind("<Deactivate>", self.deactivated)
+            if sys.platform == "win32":
+                self.bind("<FocusIn>", self.observe_windows_focus)
+                self.focus_timer = self.after(25, self.poll_windows_focus)
             ttk.Label(master, text=prompt, wraplength=360).pack()
             self.entry = ttk.Entry(master)
             self.entry.pack(fill="x")
@@ -78,8 +97,24 @@ def ask_initial_integer(title, prompt, *, parent, minvalue, maxvalue, cancel_req
             self.feedback.pack()
             return self.entry
 
-        def deactivated(self, event):
-            if event.widget is self and self.result is None:
+        def observe_windows_focus(self, _event=None):
+            if windows_dialog_focused(self):
+                self.seen_windows_focus = True
+            elif self.seen_windows_focus and self.result is None:
+                self.seen_windows_focus = False
+                cancel_request()
+
+        def poll_windows_focus(self):
+            self.observe_windows_focus()
+            self.focus_timer = self.after(25, self.poll_windows_focus)
+
+        def destroy(self):
+            if self.focus_timer is not None:
+                self.after_cancel(self.focus_timer)
+            super().destroy()
+
+        def deactivated(self, _event):
+            if self.result is None:
                 cancel_request()
 
         def validate(self):

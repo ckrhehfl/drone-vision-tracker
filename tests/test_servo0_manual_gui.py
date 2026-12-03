@@ -1,3 +1,4 @@
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -1368,25 +1369,42 @@ def test_init_dialog_focus_out_cancels_old_value_but_fresh_dialog_works(motor_tk
         dialog = next(
             w for w in panel.window.winfo_children() if isinstance(w, simpledialog.Dialog)
         )
+
+        def submit():
+            if leave:
+                outcome.append(panel.init_request is None)
+                dialog.entry.focus_force()
+                root.update()
+            dialog.entry.insert(0, "205" if dual else "90")
+            dialog.ok()
+
         dialog.entry.focus_force()
         root.update()
         if leave == "focus":
-            field.focus_force()
-            root.update()
-            # Some window managers keep a grabbed dialog active under synthetic focus_force.
-            # Deliver the same toplevel transition explicitly when the desktop keeps the grab.
-            if other.focus_get() is not field:
-                dialog.event_generate("<FocusOut>", detail="NotifyNonlinearVirtual")
+
+            def outside():
+                started_in_dialog = dialog.focus_displayof() is dialog.entry
+                if sys.platform == "win32":
+                    from tools.servo0_manual_gui import windows_dialog_focused
+
+                    started_in_dialog = windows_dialog_focused(dialog)
+                field.focus_force()
+                root.update()
+                desktop_switched = other.focus_get() is field
+                if sys.platform == "win32":
+                    desktop_switched = windows_dialog_focused(other)
+                if not (started_in_dialog and desktop_switched):
+                    # A noninteractive desktop may keep its active window. Exercise the binding.
+                    dialog.event_generate("<FocusOut>", detail="NotifyNonlinearVirtual")
+                root.after(100, submit)
+
+            root.after(80, outside)
+            return
         elif leave == "deactivate":
             dialog.event_generate("<Deactivate>")
         else:
             dialog.event_generate("<FocusOut>", detail="NotifyInferior")
-        if leave:
-            outcome.append(panel.init_request is None)
-            dialog.entry.focus_force()
-            root.update()
-        dialog.entry.insert(0, "205" if dual else "90")
-        dialog.ok()
+        submit()
 
     try:
         for leave in ("focus", "deactivate", None):
