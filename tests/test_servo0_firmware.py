@@ -123,6 +123,7 @@ int pwmWrites = 0;
 SerialMock Serial;
 WireMock Wire;
 #include "servo0_manual_safe.ino"
+#include "stale_arm.h"
 
 void command(const char *text) {
     while (*text) Serial.input.push_back(*text++);
@@ -132,6 +133,14 @@ void command(const char *text) {
 
 int main(int argc, char **argv) {
     assert(argc == 2);
+    if (std::string(argv[1]).rfind("expired-", 0) == 0) {
+        setup(); command("HELLO,ABCDEF12"); command("INIT,ABCDEF12,1,90");
+        command("ARM,ABCDEF12,2");
+        checkExpiredArm(argv[1], "", "STEP,ABCDEF12,15,+", fakeReadDelay);
+        assert(fakeOff == 205 && pwmWrites == 1);
+        command("STEP,ABCDEF12,17,+"); fakeTime += STEP_MS; loop();
+        assert(fakeOff == 206 && pwmWrites == 2); return 0;
+    }
     if (!strcmp(argv[1], "locked")) {
         setup(); command("HELLO,ABCDEF12"); command("INIT,ABCDEF12,1,90");
         assert(!ready && !armed && fakeOff == 0x1000 && pwmWrites == 0);
@@ -341,6 +350,8 @@ def test_actual_sketch_keeps_output_locked_across_startup_timeout_and_reset(tmp_
             str(tmp_path),
             "-I",
             str(SKETCH),
+            "-I",
+            str(ROOT / "tests/fixtures"),
             str(source),
             "-o",
             str(binary),
@@ -355,6 +366,11 @@ def test_actual_sketch_keeps_output_locked_across_startup_timeout_and_reset(tmp_
         return
     for scenario in (
         "rearm",
+        "expired-split",
+        "expired-past-disarm",
+        "expired-at-loop-entry",
+        "expired-queued",
+        "expired-queued-prefix",
         "normal",
         "replayed-handshake",
         "range",
@@ -430,6 +446,7 @@ int pwmWrites = 0, failOnChannel = -1;
 SerialMock Serial;
 WireMock Wire;
 #include "servo01_manual_safe.ino"
+#include "stale_arm.h"
 void command(const char *text) {
     while (*text) Serial.input.push_back(*text++);
     Serial.input.push_back('\n');
@@ -498,6 +515,15 @@ int main(int argc, char **argv) {
         command("SET,ABCDEF12,11,180"); fakeTime += STEP_MS; loop();
         assert(!armed && pwmWrites == 6);
         return 0;
+    }
+    if (std::string(argv[1]).rfind("expired-", 0) == 0) {
+        setup(); command("HELLO,ABCDEF12"); command("INIT,ABCDEF12,1,90");
+        command("CHANNEL,ABCDEF12,2,1"); command("INIT,ABCDEF12,3,205");
+        command("ARM,ABCDEF12,4");
+        checkExpiredArm(argv[1], "", "PAIR,ABCDEF12,15,++", fakeReadDelay);
+        assert(offs[0] == 205 && offs[1] == 205 && pwmWrites == 2);
+        command("PAIR,ABCDEF12,17,++"); fakeTime += STEP_MS; loop();
+        assert(offs[0] == 206 && offs[1] == 206 && pwmWrites == 4); return 0;
     }
     if (!strcmp(argv[1], "nonmotion-lease")) {
         setup(); command("HELLO,ABCDEF12"); command("INIT,ABCDEF12,1,90");
@@ -736,6 +762,8 @@ def build_dual_firmware(tmp_path_factory, flags):
             str(tmp_path),
             "-I",
             str(sketch),
+            "-I",
+            str(ROOT / "tests/fixtures"),
             str(source),
             "-o",
             str(binary),
@@ -764,6 +792,11 @@ def dual_firmware_binary(tmp_path_factory):
 def test_dual_firmware_isolates_channels_and_enforces_tilt_test_range(dual_firmware_binary):
     for scenario in (
         "nonmotion-lease",
+        "expired-split",
+        "expired-past-disarm",
+        "expired-at-loop-entry",
+        "expired-queued",
+        "expired-queued-prefix",
         "normal",
         "active",
         "min",

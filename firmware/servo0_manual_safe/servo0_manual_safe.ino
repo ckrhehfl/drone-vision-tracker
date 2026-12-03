@@ -51,6 +51,7 @@ bool ready = false;
 bool armed = false;
 int targetTicks = -1;  // 마지막 PWM 목표. 센서로 읽은 축 위치는 아니다.
 int destinationTicks = -1;
+int queuedBeforeDisarm = 0;  // Unread bytes at lock cannot start a fresh ARM.
 char session[9] = "";
 uint32_t lastSequence = 0;
 unsigned long lastCommand = 0;
@@ -80,7 +81,10 @@ void fail() {
 }
 
 void stopMotion() {
-  armed = false;
+  if (armed) {
+    armed = false;
+    queuedBeforeDisarm = Serial.available();
+  }
   destinationTicks = targetTicks;
 }
 
@@ -230,7 +234,7 @@ bool parseUnsigned(const char *text, uint32_t &value) {
   return true;
 }
 
-void handleCommand(char *line) {
+void handleCommand(char *line, bool armBlocked) {
   if (armed && millis() - lastCommand >= WATCHDOG_MS) stopMotion();
   char *parts[4] = {line, NULL, NULL, NULL};
   byte count = 1;
@@ -292,7 +296,7 @@ void handleCommand(char *line) {
     return;
   }
   if (count == 3 && strcmp(parts[0], "ARM") == 0 && targetTicks >= 0) {
-    if (armed) { stopMotion(); reply("ERR", sequence, "ALREADY_ARMED"); return; }
+    if (armBlocked || armed) { stopMotion(); reply("ERR", sequence, "ALREADY_ARMED"); return; }
     if (!enableAtomicWrites() || !currentOutputMatches()) {
       fail(); reply("ERR", sequence, "I2C"); return;
     }
@@ -340,13 +344,15 @@ void handleCommand(char *line) {
 void loop() {
   static char line[97];
   static byte length = 0;
-  static bool invalid = false, sawCR = false;
+  static bool invalid = false, sawCR = false, armBlocked = false;
   if (armed && millis() - lastCommand >= WATCHDOG_MS) stopMotion();
   for (byte budget = 0; budget < 32 && Serial.available() > 0; budget++) {
+    if (!length) armBlocked = armed || queuedBeforeDisarm > 0;
+    if (queuedBeforeDisarm > 0) --queuedBeforeDisarm;
     char input = Serial.read();
     if (input == '\n') {
       if (invalid) stopMotion();
-      else if (length > 0) { line[length] = '\0'; handleCommand(line); }
+      else if (length > 0) { line[length] = '\0'; handleCommand(line, armBlocked); }
       length = 0; invalid = false; sawCR = false;
     } else if (input == '\r' && !sawCR) {
       sawCR = true;

@@ -9,6 +9,7 @@ uint16_t visible[2] = {208, 205};
 SerialMock Serial;
 WireMock Wire;
 #include "vision_follow.ino"
+#include "../stale_arm.h"
 void send(const std::string &s) {
   for (char c : s + "\n") Serial.input.push_back(c);
   while (Serial.available()) loop();
@@ -43,6 +44,16 @@ int main(int argc, char **argv) {
       Serial.output.clear(); std::cout << std::endl;
     }
     return 0;
+  }
+  if (mode.rfind("expired-", 0) == 0 || mode.rfind("v2-expired-", 0) == 0) {
+    const bool v2 = mode.rfind("v2-", 0) == 0;
+    const std::string fields = v2 ? ",20000,20000,80,330,80,330" : ",80,330,80,330";
+    setup(); send(v2 ? "HELLO,2,ABCDEF12" : "HELLO,1,ABCDEF12");
+    send("ARM,ABCDEF12,1" + fields);
+    checkExpiredArm(v2 ? mode.substr(3) : mode, fields, "SET_TICKS,ABCDEF12,15,207,204", readDelay);
+    assert(pwmWrites == 0 && visible[0] == 208 && visible[1] == 205);
+    send("SET_TICKS,ABCDEF12,17,207,204"); tick(50);
+    assert(pwmWrites == 2 && visible[0] == 207 && visible[1] == 204); return 0;
   }
   if (mode.rfind("rate-", 0) == 0) {
     maxVisibleStep = 2;

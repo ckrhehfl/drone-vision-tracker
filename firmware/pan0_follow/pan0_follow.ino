@@ -26,6 +26,7 @@ const unsigned long WATCHDOG_MS = 500, STEP_MS = 50, WRITE_MARGIN_MS = 60;
 bool ready = false, armed = false;
 int outputTicks = -1, targetTicks = -1;
 unsigned long lastMotion = 0, lastStep = 0;
+int queuedBeforeDisarm = 0;  // Unread bytes at lock cannot start a fresh ARM.
 char session[9] = "", previousRequest[97] = "", previousReply[112] = "";
 uint32_t previousSequence = 0;
 
@@ -37,7 +38,13 @@ bool calibrated() {
          (MIN_TICKS >> 8) == (MAX_TICKS >> 8);
 }
 void hold() { targetTicks = outputTicks; }
-void disarm() { hold(); armed = false; }
+void disarm() {
+  hold();
+  if (armed) {
+    armed = false;
+    queuedBeforeDisarm = Serial.available();
+  }
+}
 void fault() { disarm(); ready = false; }
 void expire() { if (armed && millis() - lastMotion >= WATCHDOG_MS) disarm(); }
 bool readReg(byte reg, byte &value) {
@@ -161,7 +168,7 @@ void response(const char *kind, const char *who, uint32_t seq, const char *state
   Serial.println(reply);
   if (remember) strcpy(previousReply, reply);
 }
-void handle(char *line, bool armedAtStart) {
+void handle(char *line, bool armBlocked) {
   expire();
   char original[97]; strcpy(original, line);
   char *fields[5] = {line}; byte count = 1;
@@ -210,7 +217,7 @@ void handle(char *line, bool armedAtStart) {
   if (!calibrated()) { response("ERR", session, seq, "CALIBRATION_REQUIRED", true); return; }
   expire();
   if (count == 3 && !strcmp(fields[0], "ARM")) {
-    if (armedAtStart || armed) { disarm(); response("ERR", session, seq, "BAD_FORMAT", true); return; }
+    if (armBlocked || armed) { disarm(); response("ERR", session, seq, "BAD_FORMAT", true); return; }
     armed = true; hold(); lastMotion = millis();
     response("ACK", session, seq, "ARMED", true); return;
   }
@@ -237,22 +244,21 @@ void handle(char *line, bool armedAtStart) {
 void loop() {
   expire();
   static char line[97]; static byte length = 0; static bool overflow = false, carriage = false;
-  static bool armedAtStart = false;  // A partial ARM must not become a fresh grant after expiry.
+  static bool armBlocked = false;
   // Bound each parser pass so continuous serial input cannot starve the watchdog.
   for (byte budget = 0; budget < 32 && Serial.available(); ++budget) {
     expire();
+    if (!length) armBlocked = armed || queuedBeforeDisarm > 0;
+    if (queuedBeforeDisarm > 0) --queuedBeforeDisarm;
     char c = Serial.read();
     if (carriage && c != '\n') overflow = true;
     if (c == '\r') { carriage = true; continue; }
     if (c == '\n') {
       if (overflow) { disarm(); response("ERR", "UNKNOWN", 0, "LINE_TOO_LONG", false); }
-      else if (length) { line[length] = 0; handle(line, armedAtStart); }
+      else if (length) { line[length] = 0; handle(line, armBlocked); }
       length = 0; overflow = carriage = false;
     } else if ((byte)c < 32 || (byte)c > 126 || length >= 96) overflow = true;
-    else if (!overflow) {
-      if (!length) armedAtStart = armed;
-      line[length++] = c;
-    }
+    else if (!overflow) line[length++] = c;
   }
   if (armed && outputTicks >= 0 && targetTicks != outputTicks && millis() - lastStep >= STEP_MS) {
     output(outputTicks + (targetTicks > outputTicks ? 1 : -1));

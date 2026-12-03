@@ -10,6 +10,7 @@ std::vector<std::pair<int, int>> writes;
 SerialMock Serial;
 WireMock Wire;
 #include "pan0_follow.ino"
+#include "../stale_arm.h"
 
 void command(const std::string &text) {
   for (char c : text + "\n") Serial.input.push_back(c);
@@ -118,6 +119,13 @@ int main(int argc, char **argv) {
     return 0;
   }
   start();
+  if (mode.rfind("expired-", 0) == 0) {
+    const auto before = writes.size();
+    checkExpiredArm(mode, "", "SET,ABCDEF12,15,9360,0", readDelay);
+    assert(writes.size() == before && targetTicks == 205 && outputTicks == 205);
+    command("SET,ABCDEF12,17,9072,0"); fakeTime += STEP_MS; loop();
+    assert(outputTicks == 204); return 0;
+  }
   if (mode == "rearm-delayed" || mode == "rearm-split") {
     const auto writesBefore = writes.size();
     const unsigned long started = fakeTime;

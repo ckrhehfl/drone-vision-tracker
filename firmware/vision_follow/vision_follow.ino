@@ -16,6 +16,7 @@ unsigned long lastMotion = 0;
 uint32_t stepIntervalUs[2], lastCheckUs[2], lastWriteUs[2];
 byte stepTicks[2];
 bool ready = false, armed = false, ackMode = false, rateProtocol = false;
+int queuedBeforeDisarm = 0;  // Unread bytes at lock cannot start a fresh ARM.
 char session[9] = "", previousRequest[97] = "", previousReply[112] = "";
 uint32_t previousSequence = 0;
 
@@ -50,12 +51,14 @@ bool outputsMatch() {
 void hold() { for (byte ch = 0; ch < 2; ++ch) targetTicks[ch] = outputTicks[ch]; }
 void fault() { armed = ready = false; hold(); }
 void disarm() {
+  const bool wasArmed = armed;
   armed = false; hold();
   if (ackMode && ready) {
     // Restore restart eligibility only after coherent acknowledged PWM writes.
     if (!configured(0x0C) || !outputsMatch() || !writeReg(1, 4) || !configured(4)) fault();
     else ackMode = false;
   }
+  if (wasArmed) queuedBeforeDisarm = Serial.available();
 }
 void expire() { if (armed && millis() - lastMotion >= WATCHDOG_MS) disarm(); }
 void output(byte channel, int ticks) {
@@ -128,7 +131,7 @@ void setup() {
   for (byte ch = 0; ch < 2; ++ch) outputTicks[ch] = targetTicks[ch] = off[ch];
   ready = true;
 }
-void handle(char *line, bool armedAtStart) {
+void handle(char *line, bool armBlocked) {
   expire();
   char original[97]; strcpy(original, line);
   char *fields[9] = {line}; byte count = 1;
@@ -178,7 +181,7 @@ void handle(char *line, bool armedAtStart) {
     response("ACK", session, seq, armed ? "ARMED" : "DISARMED", true); return;
   }
   if (!strcmp(fields[0], "ARM")) {
-    if (armedAtStart || armed) { disarm(); response("ERR", session, seq, "ALREADY_ARMED", true); return; }
+    if (armBlocked || armed) { disarm(); response("ERR", session, seq, "ALREADY_ARMED", true); return; }
     const byte boundsAt = rateProtocol ? 5 : 3;
     if (count != boundsAt + 4) { response("ERR", session, seq, "BAD_FORMAT", true); return; }
     uint32_t rates[2];
@@ -228,21 +231,20 @@ void handle(char *line, bool armedAtStart) {
 void loop() {
   expire();
   static char line[97]; static byte length = 0; static bool overflow = false, carriage = false;
-  static bool armedAtStart = false;  // A partial ARM must not become a fresh grant after expiry.
+  static bool armBlocked = false;
   for (byte budget = 0; budget < 32 && Serial.available(); ++budget) {
     expire();
+    if (!length) armBlocked = armed || queuedBeforeDisarm > 0;
+    if (queuedBeforeDisarm > 0) --queuedBeforeDisarm;
     char c = Serial.read();
     if (carriage && c != '\n') overflow = true;
     if (c == '\r') { carriage = true; continue; }
     if (c == '\n') {
       if (overflow) { disarm(); response("ERR", "UNKNOWN", 0, "LINE_TOO_LONG", false); }
-      else if (length) { line[length] = 0; handle(line, armedAtStart); }
+      else if (length) { line[length] = 0; handle(line, armBlocked); }
       length = 0; overflow = carriage = false;
     } else if ((byte)c < 32 || (byte)c > 126 || length >= 96) overflow = true;
-    else if (!overflow) {
-      if (!length) armedAtStart = armed;
-      line[length++] = c;
-    }
+    else if (!overflow) line[length++] = c;
   }
   for (byte ch = 0; ch < 2; ++ch) {
     expire();
