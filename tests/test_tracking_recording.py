@@ -110,7 +110,9 @@ for (const [name, target] of [['lost', 60], ['found', 70]]) {
   assert.equal(video.currentTime, (target+0.5)/fps);
 }
 """
-    subprocess.run([node, "-"], input=dom + script + checks, text=True, check=True, timeout=5)
+    subprocess.run(
+        [node, "-"], input=dom + script + checks, encoding="utf-8", check=True, timeout=5
+    )
 
 
 def test_same_exposure_maps_to_decoded_image_and_box_after_a_long_pause(tmp_path, monkeypatch):
