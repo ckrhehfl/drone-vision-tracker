@@ -317,6 +317,7 @@ def test_video_stop_orders_serial_writes(monkeypatch, target, stop_first):
     link, port, clock = connected()
     session = SimpleNamespace(
         serial_write_lock=threading.Lock(),
+        video_verification_done=None,
         stop=threading.Event(),
         pan_tilt=None,
         errors=queue.Queue(),
@@ -396,6 +397,7 @@ def test_video_uses_host_age_and_acknowledges_each_result(monkeypatch):
 
     class Session:
         def __init__(self, *a, **kw):
+            self.video_verification_done = None
             self.errors, self.results = queue.Queue(), queue.Queue()
             self.stop, self.display_ack = threading.Event(), threading.Event()
             self.video_displayed = 0
@@ -443,7 +445,9 @@ def test_video_uses_host_age_and_acknowledges_each_result(monkeypatch):
     assert sessions[0].video_displayed == 3
 
 
-@pytest.mark.parametrize("failure", ["race", "during_cleanup", "metrics", "none", "duration"])
+@pytest.mark.parametrize(
+    "failure", ["race", "during_cleanup", "metrics", "none", "duration", "slow_hash"]
+)
 def test_video_exit_reports_late_errors_after_cleanup(failure, tmp_path, monkeypatch):
     import queue
     import threading
@@ -453,6 +457,7 @@ def test_video_exit_reports_late_errors_after_cleanup(failure, tmp_path, monkeyp
 
     class Session:
         def __init__(self, *args, **kwargs):
+            self.video_verification_done = None
             self.errors = queue.Queue()
             self.stop, self.display_ack = threading.Event(), threading.Event()
             self.error = None
@@ -468,17 +473,26 @@ def test_video_exit_reports_late_errors_after_cleanup(failure, tmp_path, monkeyp
             sessions.append(self)
 
         def result(self):
-            if failure == "none" and not self.display_ack.is_set():
+            if failure in {"none", "slow_hash"} and not self.display_ack.is_set():
                 return video_result(clock(), 1)
             if failure == "race":
                 self.error = "decode failed during result acknowledgement"
                 self.errors.put(self.error)
                 self.stop.set()
+            elif failure == "slow_hash":
+                self.video_verification_done = SimpleNamespace(wait=self.finish_hash)
+                self.stop.set()
             elif failure != "duration":
                 self.stop.set()
             raise queue.Empty
 
+        def finish_hash(self, *, timeout):
+            assert 2 < timeout <= 5
+            clock.sleep(2.5)
+            self.video_verification_done = None
+
         def join(self, timeout):
+            assert self.video_verification_done is None
             if failure == "during_cleanup":
                 self.error = "worker failed during join"
                 self.errors.put(self.error)
@@ -502,8 +516,9 @@ def test_video_exit_reports_late_errors_after_cleanup(failure, tmp_path, monkeyp
     video, model = tmp_path / "video", tmp_path / "model"
     video.touch()
     model.touch()
-    result = main(["--video", str(video), "--model", str(model), "--duration", "0.15"])
-    assert result == (0 if failure == "none" else 1)
+    duration = "5" if failure == "slow_hash" else "0.15"
+    result = main(["--video", str(video), "--model", str(model), "--duration", duration])
+    assert result == (0 if failure in {"none", "slow_hash"} else 1)
     assert sessions[0].stop.is_set() and sessions[0].cleaned
 
 
@@ -524,6 +539,7 @@ def test_non_ascii_disarm_still_cleans_video_and_closes_port(tmp_path, monkeypat
         results=queue.Queue(),
         stop=threading.Event(),
         serial_write_lock=threading.Lock(),
+        video_verification_done=None,
         display_ack=SimpleNamespace(set=lambda: session.stop.set()),
         video_displayed=0,
         threads=[],
@@ -581,6 +597,7 @@ def test_video_warmup_precedes_arm_and_preserves_first_result(case, monkeypatch)
 
     class Session:
         def __init__(self, *args, **kwargs):
+            self.video_verification_done = None
             clock.sleep(0.3)
             self.errors, self.stop = queue.Queue(), threading.Event()
             self.results = SimpleNamespace(get_nowait=self.result)

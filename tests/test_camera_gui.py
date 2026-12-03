@@ -4023,6 +4023,56 @@ def test_pan0_video_waits_for_each_consumed_frame(video_runtime, monkeypatch):
     assert all(row["processed"] for row in session.metrics.frames.values())
 
 
+@pytest.mark.parametrize("changed", [False, True], ids=["unchanged", "changed"])
+def test_pan0_disarms_while_final_video_hash_is_pending(video_runtime, monkeypatch, changed):
+    from contextlib import nullcontext
+    from unittest.mock import Mock
+
+    from tools import training_data
+    from tools.pan0_follow import Pan0Profile, run
+
+    checking, disarmed = threading.Event(), threading.Event()
+    checked, writes_during_hash = [], []
+    source_reads = 0
+    sha256 = training_data.sha256
+
+    def digest(path):
+        nonlocal source_reads
+        if path.suffix == ".mp4":
+            source_reads += 1
+            if source_reads == 2:
+                checking.set()
+                checked.append(disarmed.wait(1))
+                if changed:
+                    path.write_bytes(b"changed during playback")
+        return sha256(path)
+
+    def request(name, *values, dispatch=None):
+        def write():
+            if checking.is_set():
+                writes_during_hash.append(name)
+            if name == "DISARM":
+                disarmed.set()
+            return True
+
+        return dispatch(write) if dispatch is not None else write()
+
+    link = Mock()
+    link.arm.side_effect = lambda **kw: request("ARM", **kw)
+    link.request.side_effect = request
+    link.send.side_effect = lambda command, **kw: request(command.state, **kw)
+    monkeypatch.setattr(training_data, "sha256", digest)
+    launch, control = video_runtime
+    session = launch()
+    monkeypatch.setattr("tools.camera_gui.CameraSession", lambda *a, **kw: session)
+    with pytest.raises(RuntimeError, match="원본 동영상이 변경") if changed else nullcontext():
+        run(Pan0Profile(200, 205, 210, 1), link=link, video="mock", model="mock", duration=8)
+
+    assert checked == [True] and set(writes_during_hash) <= {"DISARM"}
+    assert session.video_displayed == 3 and control["released"] == 1
+    assert session.metrics.settings["video_complete"] is (not changed)
+
+
 @pytest.mark.parametrize("flip_vertical", [False, True])
 def test_video_pipeline_processes_every_frame_pauses_and_finishes_after_final_display(
     video_runtime,

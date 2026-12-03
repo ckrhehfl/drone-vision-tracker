@@ -794,6 +794,7 @@ def observation_for_preview(result, captured, shape, now):
 
 class CameraSession:
     pan_tilt: PanTiltController | None = None
+    video_verification_done: threading.Event | None = None
     manual_target_lost = True
     manual_detector_path = None
     requested_box = None  # A new drag creates a new tuple, even at the same coordinates.
@@ -991,10 +992,11 @@ class CameraSession:
                         raise ValueError(
                             "영상 디코딩이 중간에 끊겼습니다. 전체 영상 평가는 불가합니다."
                         )
+                    self.video_verification_done = threading.Event()
+                    self.request_stop()
                     if sha256(self.video_path) != digest:
                         raise ValueError("테스트 중 원본 동영상이 변경됐습니다.")
                     settings["video_complete"] = True
-                    self.request_stop()
                     break
                 timestamp = capture.get(cv2.CAP_PROP_POS_MSEC) / 1000
                 if (
@@ -1030,6 +1032,8 @@ class CameraSession:
             self.errors.put(f"영상 테스트 오류: {exc}")
             self.request_stop()
         finally:
+            if self.video_verification_done is not None:
+                self.video_verification_done.set()
             if capture is not None:
                 capture.release()
 

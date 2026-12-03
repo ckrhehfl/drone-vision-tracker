@@ -297,6 +297,9 @@ def run(
                 print(f"DISARM 미확인: {exc}", flush=True)
         if session is not None:
             session.request_stop()
+            if session.video_verification_done is not None:
+                # After the disarm attempt, the file hash can use the remaining trial time.
+                session.video_verification_done.wait(timeout=max(0, duration - (clock() - start)))
             for thread in session.threads:
                 thread.join(timeout=2)
             if session.alive():
