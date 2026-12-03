@@ -70,6 +70,8 @@ def vision_firmware(tmp_path_factory):
         "ping",
         "replay",
         "rearm",
+        "rearm-delayed",
+        "rearm-split",
         "session",
         "stale",
         "malformed",

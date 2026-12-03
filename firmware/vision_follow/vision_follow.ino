@@ -128,7 +128,7 @@ void setup() {
   for (byte ch = 0; ch < 2; ++ch) outputTicks[ch] = targetTicks[ch] = off[ch];
   ready = true;
 }
-void handle(char *line) {
+void handle(char *line, bool armedAtStart) {
   expire();
   char original[97]; strcpy(original, line);
   char *fields[9] = {line}; byte count = 1;
@@ -178,7 +178,7 @@ void handle(char *line) {
     response("ACK", session, seq, armed ? "ARMED" : "DISARMED", true); return;
   }
   if (!strcmp(fields[0], "ARM")) {
-    if (armed) { disarm(); response("ERR", session, seq, "ALREADY_ARMED", true); return; }
+    if (armedAtStart || armed) { disarm(); response("ERR", session, seq, "ALREADY_ARMED", true); return; }
     const byte boundsAt = rateProtocol ? 5 : 3;
     if (count != boundsAt + 4) { response("ERR", session, seq, "BAD_FORMAT", true); return; }
     uint32_t rates[2];
@@ -228,6 +228,7 @@ void handle(char *line) {
 void loop() {
   expire();
   static char line[97]; static byte length = 0; static bool overflow = false, carriage = false;
+  static bool armedAtStart = false;  // A partial ARM must not become a fresh grant after expiry.
   for (byte budget = 0; budget < 32 && Serial.available(); ++budget) {
     expire();
     char c = Serial.read();
@@ -235,10 +236,13 @@ void loop() {
     if (c == '\r') { carriage = true; continue; }
     if (c == '\n') {
       if (overflow) { disarm(); response("ERR", "UNKNOWN", 0, "LINE_TOO_LONG", false); }
-      else if (length) { line[length] = 0; handle(line); }
+      else if (length) { line[length] = 0; handle(line, armedAtStart); }
       length = 0; overflow = carriage = false;
     } else if ((byte)c < 32 || (byte)c > 126 || length >= 96) overflow = true;
-    else if (!overflow) line[length++] = c;
+    else if (!overflow) {
+      if (!length) armedAtStart = armed;
+      line[length++] = c;
+    }
   }
   for (byte ch = 0; ch < 2; ++ch) {
     expire();

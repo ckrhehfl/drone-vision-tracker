@@ -59,6 +59,14 @@ def angle_to_ticks(angle):
     return LEFT_TICKS - (angle * (LEFT_TICKS - RIGHT_TICKS) + 90) // 180
 
 
+def parse_reported_ticks(field):
+    if field == "-1":
+        return -1
+    if not field.isascii() or not field.isdecimal() or len(field) > 3 or field.startswith("0"):
+        raise ValueError("PWM 틱 응답 형식이 올바르지 않습니다.")
+    return int(field)
+
+
 def windows_dialog_focused(window):
     from ctypes import windll
     from ctypes.wintypes import HWND, UINT
@@ -291,7 +299,7 @@ class Servo0Link:
                 self.fail("안전 스케치의 준비 응답이 올바르지 않습니다.")
                 return
             try:
-                ticks = int(fields[4])
+                ticks = parse_reported_ticks(fields[4])
             except ValueError:
                 self.fail("초기 PWM 응답이 올바르지 않습니다.")
                 return
@@ -313,7 +321,7 @@ class Servo0Link:
                 self.fail("스케치의 명령 응답이 올바르지 않습니다.")
                 return
             try:
-                ticks = int(fields[4])
+                ticks = parse_reported_ticks(fields[4])
             except ValueError:
                 self.fail("PWM 응답이 올바르지 않습니다.")
                 return
@@ -344,7 +352,7 @@ class Servo0Link:
             while b"\n" in self.buffer:
                 line, _, remainder = self.buffer.partition(b"\n")
                 self.buffer = bytearray(remainder)
-                self.handle_line(line.rstrip(b"\r").decode("ascii", errors="replace"))
+                self.handle_line(line.removesuffix(b"\r").decode("ascii", errors="replace"))
                 if self.device is None:
                     return
             if len(self.buffer) > 512:

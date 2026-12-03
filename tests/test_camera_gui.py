@@ -4000,6 +4000,29 @@ def video_runtime(monkeypatch, tmp_path):
         assert not session.alive()
 
 
+def test_pan0_video_waits_for_each_consumed_frame(video_runtime, monkeypatch):
+    import time
+
+    from tools.pan0_follow import Pan0Profile, run
+
+    launch, control = video_runtime
+    session = launch()
+    monkeypatch.setattr("tools.camera_gui.CameraSession", lambda *args, **kwargs: session)
+    acknowledged = []
+    signal = session.display_ack.set
+
+    def acknowledge():
+        acknowledged.append(session.video_displayed)
+        signal()
+
+    monkeypatch.setattr(session.display_ack, "set", acknowledge)
+    run(Pan0Profile(200, 205, 210, 1), video="mock", model="mock", duration=8, clock=time.monotonic)
+
+    assert acknowledged == [1, 2, 3]
+    assert session.metrics.settings["video_complete"] and control["released"] == 1
+    assert all(row["processed"] for row in session.metrics.frames.values())
+
+
 @pytest.mark.parametrize("flip_vertical", [False, True])
 def test_video_pipeline_processes_every_frame_pauses_and_finishes_after_final_display(
     video_runtime,

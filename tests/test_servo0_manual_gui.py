@@ -396,6 +396,41 @@ def test_lost_motion_ack_attempts_stop_before_closing(command, stop_write_fails,
     assert device.closed and link.device is None and not link.ready and not link.armed
 
 
+@pytest.mark.parametrize("command", ["SET", "HOME"])
+@pytest.mark.parametrize("invalid", [" 80", "80 ", "+80", "8_0", "080", "-01", "80\r"])
+def test_corrupt_tick_ack_stops_before_closing(command, invalid):
+    if command == "SET":
+        _, device, link, control = connected(280)
+    else:
+        _, device, link, control = dual_connected("SERVO01_HOME")
+        link.initialize(90)
+        control.poll()
+        link.select(1)
+        control.poll()
+        link.initialize_tilt(280)
+        control.poll()
+    arm(control)
+    device.delay_command = command
+    assert link.move_to(160) if command == "SET" else link.home()
+    assert device.delayed.endswith(b"280\n")
+    device.incoming.extend(device.delayed[:-4] + invalid.encode("ascii") + b"\r\n")
+    control.poll()
+    assert device.closed and not link.armed and link.device is None
+    assert [cmd[0] for cmd in device.commands].count("STOP") == 1
+
+
+@pytest.mark.parametrize("invalid", [" 80", "+80", "8_0", "-01", "080"])
+def test_corrupt_ready_ticks_cannot_enable_manual_panel(invalid):
+    clock, device = Clock(), FakeServo()
+    link = Servo0Link(device, clock)
+    link.poll()
+    clock.advance(2)
+    link.poll()
+    device.incoming = device.incoming.replace(b",OK,205", b",OK," + invalid.encode("ascii"))
+    link.poll()
+    assert device.closed and not link.ready and not link.armed
+
+
 @pytest.mark.parametrize("panel", ["single", "dual"])
 @pytest.mark.parametrize("interruption", ["stop", "focus", "reconnect"])
 def test_init_dialog_result_belongs_to_its_live_request(monkeypatch, panel, interruption):

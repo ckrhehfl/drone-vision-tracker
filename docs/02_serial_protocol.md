@@ -170,6 +170,8 @@ ARM은 OCH ACK 모드만 설정하고 PWM 명령은 쓰지 않는다. 각 축 PW
 리셋 재접속도 잠근다. HELLO와 새 세션은 구동을 해제하며, 같은 세션의 sequence를 초기화하지 않는다.
 중복은 과거 ACK만 반환하고 이동·watchdog을 갱신하지 않는다. 이전/충돌 sequence와 잘못된
 형식·범위는 구동을 잠근다. 진단 PING은 ACK 형식의 ARMED/DISARMED를 반환하되 watchdog을 연장하지 않는다.
+PAN0와 VISION은 구동 중 받기 시작한 새 순번의 ARM을 거부한다. 줄 수신이나 I²C 읽기 중에
+500ms가 지나도 구동을 다시 허가하지 않는다. 잠금 후 새 순번으로 ARM을 보내야 한다.
 호스트는 오류 후 FAULT를 유지하며 DISARM 이외 재전송·재ARM을 하지 않는다.
 정리 DISARM의 유효한 과거 ACK만 고정 deadline 안에서 건너뛴다.
 
@@ -196,6 +198,8 @@ DIAG,A1B2C3D4,1,1,32,12,121,0,82,0,330
 마지막 명령 순번을 보존한다. 세션이 준비된 뒤 ACK가 잘못됐거나 300ms 안에 도착하지 않으면
 호스트는 연결을 닫기 전에 `STOP,<session>`을 한 번 시도한다. 송신 단절 시 보드의
 500ms watchdog이 목표 갱신을 중단한다. 마지막 PWM은 유지된다.
+두 수동 패널은 READY·ACK의 PWM 틱을 보드가 보내는 ASCII 십진 표기로 읽는다. 공백·더하기 기호·
+앞자리 0은 거부하며, 초기 출력이 없는 축은 정확히 `-1`로 표시한다.
 
 0번 전용 스케치는 `READY` 전에 `LIMITS,<session>,<pan_min>,<pan_max>`를 보낸다.
 두 축 수동 스케치는 `READY` 전에 `LIMITS,<session>,<pan_min>,<pan_max>,<tilt_min>,<tilt_max>`를 보낸다.

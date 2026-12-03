@@ -131,6 +131,27 @@ int main(int argc, char **argv) {
   if (mode == "cross" || mode.rfind("fail", 0) == 0) initialize(255, 255);
   if (mode == "reverse-cross") initialize(256, 256);
   start();
+  if (mode == "rearm-delayed" || mode == "rearm-split") {
+    const auto writesBefore = pwmWrites;
+    const unsigned long started = fakeTime;
+    fakeTime = started + 495;
+    std::string request = "ARM,ABCDEF12,3,80,330,80,330";
+    if (mode == "rearm-split") {
+      Serial.input.push_back('A'); loop();
+      fakeTime += 10;
+      request.erase(0, 1);
+    } else {
+      readDelay = 10;
+    }
+    send(request);
+    assert(!armed && Serial.output.find("ERR,ABCDEF12,3,ALREADY_ARMED") != std::string::npos);
+    fakeTime = started + 600; send("SET_TICKS,ABCDEF12,4,207,204"); loop();
+    assert(!armed && pwmWrites == writesBefore);
+    assert(Serial.output.find("ERR,ABCDEF12,4,NOT_ARMED") != std::string::npos);
+    send("ARM,ABCDEF12,5,80,330,80,330");
+    assert(armed && pwmWrites == writesBefore);
+    return 0;
+  }
   if (mode == "diag-armed") {
     send("SET_TICKS,ABCDEF12,2,80,330");
     const std::vector<byte> before(registers_, registers_ + 256);

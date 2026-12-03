@@ -118,6 +118,27 @@ int main(int argc, char **argv) {
     return 0;
   }
   start();
+  if (mode == "rearm-delayed" || mode == "rearm-split") {
+    const auto writesBefore = writes.size();
+    const unsigned long started = fakeTime;
+    fakeTime = started + 495;
+    std::string request = "ARM,ABCDEF12,3";
+    if (mode == "rearm-split") {
+      Serial.input.push_back('A'); loop();
+      fakeTime += 10;
+      request.erase(0, 1);
+    } else {
+      readDelay = 10;
+    }
+    command(request);
+    assert(!armed && Serial.output.find("ERR,ABCDEF12,3,BAD_FORMAT") != std::string::npos);
+    fakeTime = started + 600; command("SET,ABCDEF12,4,9360,0"); loop();
+    assert(!armed && writes.size() == writesBefore);
+    assert(Serial.output.find("ERR,ABCDEF12,4,NOT_ARMED") != std::string::npos);
+    command("ARM,ABCDEF12,5");
+    assert(armed && writes.size() == writesBefore);
+    return 0;
+  }
   if (mode == "track-hold") {
     command("SET,ABCDEF12,3,9360,0"); assert(targetTicks == 200 && outputTicks == 205);
     fakeTime += 50; loop(); assert(outputTicks == 204);

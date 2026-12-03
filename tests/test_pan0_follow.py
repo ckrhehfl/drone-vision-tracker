@@ -302,6 +302,10 @@ def test_operator_cancel_closes_without_arm(monkeypatch):
     assert port.writes == []
 
 
+def video_result(captured, frame_number, box=(70, 45, 80, 55)):
+    return captured, (100, 100), box, 0, None, "YOLO", None, (frame_number / 30, frame_number)
+
+
 def test_video_uses_host_age_and_acknowledges_each_result(monkeypatch):
     import queue
     import threading
@@ -316,10 +320,10 @@ def test_video_uses_host_age_and_acknowledges_each_result(monkeypatch):
             self.video_displayed = 0
             self.threads = []
             self.metrics = SimpleNamespace(report=lambda: {})
-            self.results.put((clock(), (100, 100), (70, 45, 80, 55), 0, None, "YOLO"))
-            self.results.put((clock() + 0.05, (100, 100), (70, 45, 80, 55), 0, None, "YOLO"))
+            self.results.put(video_result(clock(), 1))
+            self.results.put(video_result(clock() + 0.05, 2))
             # Media timestamps can be fresh while the real inference result is late.
-            self.results.put((clock() - 1, (100, 100), (70, 45, 80, 55), 0, None, "YOLO"))
+            self.results.put(video_result(clock() - 1, 3))
             sessions.append(self)
 
         def request_stop(self):
@@ -355,6 +359,7 @@ def test_video_uses_host_age_and_acknowledges_each_result(monkeypatch):
     assert [c.state for c in commands[:3]] == ["HOLD", "TRACK", "HOLD"]
     assert all(c.state == "HOLD" for c in commands[2:])
     assert sessions[0].results.empty() and sessions[0].display_ack.is_set()
+    assert sessions[0].video_displayed == 3
 
 
 @pytest.mark.parametrize("failure", ["race", "during_cleanup", "metrics", "none", "duration"])
@@ -383,7 +388,7 @@ def test_video_exit_reports_late_errors_after_cleanup(failure, tmp_path, monkeyp
 
         def result(self):
             if failure == "none" and not self.display_ack.is_set():
-                return clock(), (100, 100), (70, 45, 80, 55)
+                return video_result(clock(), 1)
             if failure == "race":
                 self.error = "decode failed during result acknowledgement"
                 self.errors.put(self.error)
@@ -445,7 +450,7 @@ def test_non_ascii_disarm_still_cleans_video_and_closes_port(tmp_path, monkeypat
         metrics=SimpleNamespace(report=lambda: {"status": "completed"}),
         finish=lambda: cleaned.append(True),
     )
-    session.results.put((time.monotonic(), (100, 100), (45, 45, 55, 55)))
+    session.results.put(video_result(time.monotonic(), 1, (45, 45, 55, 55)))
     cleaned = []
     clock, port = Clock(), BadDisarmPort()
     link = Pan0Serial(port, PROFILE, clock=clock, sleep=clock.sleep)
@@ -519,10 +524,9 @@ def test_video_warmup_precedes_arm_and_preserves_first_result(case, monkeypatch)
             if self.delivered == 1:
                 events.append("ready")
                 captured = 0 if case == "old_capture" else clock()
-                events.append(("first_capture", captured))
             else:
                 captured = clock()
-            return captured, (100, 100), (70, 45, 80, 55)
+            return video_result(captured, self.delivered)
 
         def request_stop(self):
             self.stop.set()
@@ -571,7 +575,6 @@ def test_video_warmup_precedes_arm_and_preserves_first_result(case, monkeypatch)
         assert events[-2:] == ["ARM", "DISARM"] and not acknowledgements and not commands
     else:
         assert events.index("ready") < events.index("ARM") < events.index("SET")
-        original = next(item[1] for item in events if isinstance(item, tuple))
-        assert acknowledgements[0] == original and len(acknowledgements) == 3
+        assert acknowledgements == [1, 2, 3]
         assert [command.state for command in commands[:3]] == ["HOLD", "HOLD", "TRACK"]
     assert sessions[0].cleaned and sessions[0].stop.is_set()

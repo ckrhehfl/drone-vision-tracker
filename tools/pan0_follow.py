@@ -256,7 +256,7 @@ def run(
                     command = controller.update(
                         captured, shape, box[:4] if box is not None else None, now=now
                     )
-                    session.video_displayed = captured
+                    session.video_displayed = result[7][1]
                     session.display_ack.set()
                 else:
                     command = controller.snapshot(now)

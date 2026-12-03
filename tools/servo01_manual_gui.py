@@ -11,6 +11,7 @@ from tools.servo0_manual_gui import (
     Servo0Link,
     Servo0Window,
     angle_to_ticks,
+    parse_reported_ticks,
 )
 
 TILT_MIN_TICKS = 80
@@ -135,7 +136,7 @@ class Servo01Link(Servo0Link):
                 self.fail("두 축의 명령 응답이 올바르지 않습니다.")
                 return
             try:
-                values = [int(value) for value in fields[4].split(":")]
+                values = [parse_reported_ticks(value) for value in fields[4].split(":")]
             except ValueError:
                 values = []
             if len(values) != 2 or any(

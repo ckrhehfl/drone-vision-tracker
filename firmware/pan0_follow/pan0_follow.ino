@@ -161,7 +161,7 @@ void response(const char *kind, const char *who, uint32_t seq, const char *state
   Serial.println(reply);
   if (remember) strcpy(previousReply, reply);
 }
-void handle(char *line) {
+void handle(char *line, bool armedAtStart) {
   expire();
   char original[97]; strcpy(original, line);
   char *fields[5] = {line}; byte count = 1;
@@ -210,7 +210,7 @@ void handle(char *line) {
   if (!calibrated()) { response("ERR", session, seq, "CALIBRATION_REQUIRED", true); return; }
   expire();
   if (count == 3 && !strcmp(fields[0], "ARM")) {
-    if (armed) { disarm(); response("ERR", session, seq, "BAD_FORMAT", true); return; }
+    if (armedAtStart || armed) { disarm(); response("ERR", session, seq, "BAD_FORMAT", true); return; }
     armed = true; hold(); lastMotion = millis();
     response("ACK", session, seq, "ARMED", true); return;
   }
@@ -237,6 +237,7 @@ void handle(char *line) {
 void loop() {
   expire();
   static char line[97]; static byte length = 0; static bool overflow = false, carriage = false;
+  static bool armedAtStart = false;  // A partial ARM must not become a fresh grant after expiry.
   // Bound each parser pass so continuous serial input cannot starve the watchdog.
   for (byte budget = 0; budget < 32 && Serial.available(); ++budget) {
     expire();
@@ -245,10 +246,13 @@ void loop() {
     if (c == '\r') { carriage = true; continue; }
     if (c == '\n') {
       if (overflow) { disarm(); response("ERR", "UNKNOWN", 0, "LINE_TOO_LONG", false); }
-      else if (length) { line[length] = 0; handle(line); }
+      else if (length) { line[length] = 0; handle(line, armedAtStart); }
       length = 0; overflow = carriage = false;
     } else if ((byte)c < 32 || (byte)c > 126 || length >= 96) overflow = true;
-    else if (!overflow) line[length++] = c;
+    else if (!overflow) {
+      if (!length) armedAtStart = armed;
+      line[length++] = c;
+    }
   }
   if (armed && outputTicks >= 0 && targetTicks != outputTicks && millis() - lastStep >= STEP_MS) {
     output(outputTicks + (targetTicks > outputTicks ? 1 : -1));

@@ -85,6 +85,8 @@ def firmware(tmp_path_factory):
         "hello",
         "conflict",
         "watchdog",
+        "rearm-delayed",
+        "rearm-split",
         "slow-read",
         "i2c",
         "partial",
