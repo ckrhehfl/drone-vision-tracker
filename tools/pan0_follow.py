@@ -107,7 +107,7 @@ class Pan0Serial:
             raise RuntimeError("펌웨어 시험 범위가 호스트와 다름: ARM하지 않음")
         self.connected = True
 
-    def request(self, command, *values):
+    def request(self, command, *values, dispatch=None):
         states = {"ARM": "ARMED", "SET": "TRACK", "HOLD": "HOLD", "DISARM": "DISARMED"}
         if command not in states:
             raise ValueError("지원하지 않는 PAN0 명령")
@@ -117,9 +117,17 @@ class Pan0Serial:
             raise RuntimeError("Serial FAULT: 운영자 확인을 받는 새 연결 필요")
         if command in {"SET", "HOLD"} and not self.armed:
             raise RuntimeError("운영자의 새 ARM 필요")
-        self.sequence += 1
-        try:
+
+        def write():
+            self.sequence += 1
             self._write(",".join(map(str, (command, self.session, self.sequence, *values))))
+            return True
+
+        try:
+            if dispatch is None or command == "DISARM":
+                write()
+            elif not dispatch(write):
+                return None
             if command in {"SET", "HOLD"}:
                 self.last_goal = self.clock()
             deadline = self.clock() + 0.15
@@ -158,14 +166,14 @@ class Pan0Serial:
             self.armed = False
             raise
 
-    def arm(self):
-        self.request("ARM")
+    def arm(self, *, dispatch=None):
+        self.request("ARM", dispatch=dispatch)
 
-    def send(self, command):
+    def send(self, command, *, dispatch=None):
         if self.clock() - self.last_goal < 0.05:
             return None
         if command.state == "HOLD":
-            return self.request("HOLD")
+            return self.request("HOLD", dispatch=dispatch)
         if not math.isfinite(command.pan_deg):
             raise ValueError("PAN0 목표가 유한수가 아님")
         angle = round(command.pan_deg * 100)
@@ -175,7 +183,7 @@ class Pan0Serial:
             <= self.profile.centidegrees(self.profile.minimum)
         ):
             raise ValueError("PAN0 목표 범위 초과")
-        return self.request("SET", angle, 0)
+        return self.request("SET", angle, 0, dispatch=dispatch)
 
     def close(self):
         try:
@@ -200,6 +208,11 @@ def run(
     controller = profile.controller()
     session = None
     pending_result = None
+
+    def write_during_video(write):
+        with session.serial_write_lock:
+            return not session.stop.is_set() and clock() - start < duration and write()
+
     try:
         start = clock()
         if video is not None:
@@ -224,11 +237,14 @@ def run(
                     sleep(0.01)
             if session.stop.is_set() or clock() - start >= duration:
                 raise RuntimeError("시험 시작 전에 첫 영상 처리 결과를 기다리는 시간이 끝났습니다.")
+        write_options = {"dispatch": write_during_video} if session is not None else {}
         if link is not None:
-            link.arm()
+            link.arm(**write_options)
             if clock() - start >= duration or (session is not None and session.stop.is_set()):
-                raise RuntimeError("ARM 응답 뒤 시험 기한이 지났거나 영상 입력이 종료됐습니다.")
-            link.request("SET", profile.centidegrees(profile.start), 0)
+                raise RuntimeError(
+                    "구동 허가 단계에서 시험 기한이 지났거나 영상 입력이 종료됐습니다."
+                )
+            link.request("SET", profile.centidegrees(profile.start), 0, **write_options)
         previous_state = None
         while clock() - start < duration:
             now = clock()
@@ -264,7 +280,7 @@ def run(
                     controller.stop()
                     break
             if link is not None:
-                link.send(command)
+                link.send(command, **write_options)
             state = (command.state, round(330 - command.pan_deg * 100 / 72))
             if state != previous_state:
                 print(

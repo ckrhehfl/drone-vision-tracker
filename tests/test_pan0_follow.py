@@ -306,6 +306,87 @@ def video_result(captured, frame_number, box=(70, 45, 80, 55)):
     return captured, (100, 100), box, 0, None, "YOLO", None, (frame_number / 30, frame_number)
 
 
+@pytest.mark.parametrize("target", ["ARM", "initial SET", "tracking SET", "HOLD"])
+@pytest.mark.parametrize("stop_first", [True, False], ids=["stop-first", "write-first"])
+def test_video_stop_orders_serial_writes(monkeypatch, target, stop_first):
+    import queue
+    import threading
+
+    from tools.camera_gui import CameraSession
+
+    link, port, clock = connected()
+    session = SimpleNamespace(
+        serial_write_lock=threading.Lock(),
+        stop=threading.Event(),
+        pan_tilt=None,
+        errors=queue.Queue(),
+        video_displayed=0,
+        display_ack=threading.Event(),
+        metrics=SimpleNamespace(report=lambda: {}),
+        threads=[],
+        alive=lambda: False,
+        finish=lambda: None,
+    )
+    session.request_stop = lambda: CameraSession.request_stop(session)
+    session.results = SimpleNamespace(
+        get_nowait=lambda: video_result(
+            clock(), session.video_displayed + 1, None if target == "HOLD" else (70, 45, 80, 55)
+        )
+    )
+    monkeypatch.setattr("tools.camera_gui.CameraSession", lambda *args, **kwargs: session)
+    request, write, read = link.request, port.write, port.read
+    commands_at_stop, write_locks, ack_locks = [], [], []
+    at_target = False
+
+    def stop_video():
+        session.request_stop()
+        commands_at_stop.extend(row[0] for row in port.writes)
+
+    def at_request(command, *args, **kwargs):
+        nonlocal at_target
+        name = command
+        if command == "SET":
+            name = "tracking SET" if any(row[0] == "SET" for row in port.writes) else "initial SET"
+        at_target = name == target and not commands_at_stop
+        if at_target and stop_first:
+            stop_video()
+        try:
+            return request(command, *args, **kwargs)
+        finally:
+            at_target = False
+
+    def at_write(data):
+        if at_target:
+            write_locks.append(session.serial_write_lock.locked())
+        return write(data)
+
+    def at_read(count):
+        if at_target and not stop_first and not ack_locks:
+            ack_locks.append(session.serial_write_lock.locked())
+            if not ack_locks[-1]:
+                stop_video()
+        return read(count)
+
+    monkeypatch.setattr(link, "request", at_request)
+    monkeypatch.setattr(port, "write", at_write)
+    monkeypatch.setattr(port, "read", at_read)
+    # Stopping during the ARM stage aborts startup. A normal video end after startup is successful.
+    with pytest.raises(RuntimeError, match="영상") if target == "ARM" else nullcontext():
+        run(
+            PROFILE,
+            link=link,
+            video="memory",
+            model="memory",
+            duration=1,
+            clock=clock,
+            sleep=clock.sleep,
+        )
+    assert commands_at_stop
+    assert write_locks == ([] if stop_first else [True])
+    assert ack_locks == ([] if stop_first else [False])
+    assert [row[0] for row in port.writes] == [*commands_at_stop, "DISARM"]
+
+
 def test_video_uses_host_age_and_acknowledges_each_result(monkeypatch):
     import queue
     import threading
@@ -336,13 +417,13 @@ def test_video_uses_host_age_and_acknowledges_each_result(monkeypatch):
             return False
 
     class Link:
-        def arm(self):
+        def arm(self, *, dispatch=None):
             pass
 
-        def request(self, *a):
+        def request(self, *a, dispatch=None):
             pass
 
-        def send(self, command):
+        def send(self, command, *, dispatch=None):
             commands.append(command)
 
     sessions = []
@@ -442,6 +523,7 @@ def test_non_ascii_disarm_still_cleans_video_and_closes_port(tmp_path, monkeypat
         errors=queue.Queue(),
         results=queue.Queue(),
         stop=threading.Event(),
+        serial_write_lock=threading.Lock(),
         display_ack=SimpleNamespace(set=lambda: session.stop.set()),
         video_displayed=0,
         threads=[],
@@ -538,17 +620,17 @@ def test_video_warmup_precedes_arm_and_preserves_first_result(case, monkeypatch)
             self.cleaned = True
 
     class Link:
-        def arm(self):
+        def arm(self, *, dispatch=None):
             assert "ready" in events
             events.append("ARM")
             clock.sleep(0.8 if case == "late_arm" else 0.2)
             if case == "stop_after_arm":
                 sessions[0].stop.set()
 
-        def request(self, command, *args):
+        def request(self, command, *args, dispatch=None):
             events.append(command)
 
-        def send(self, command):
+        def send(self, command, *, dispatch=None):
             commands.append(command)
 
     monkeypatch.setattr("tools.camera_gui.CameraSession", Session)
@@ -556,8 +638,8 @@ def test_video_warmup_precedes_arm_and_preserves_first_result(case, monkeypatch)
         "error": "model warmup failed",
         "timeout": "첫 영상 처리 결과",
         "stop": "첫 영상 처리 결과",
-        "late_arm": "ARM 응답 뒤",
-        "stop_after_arm": "ARM 응답 뒤",
+        "late_arm": "구동 허가 단계",
+        "stop_after_arm": "구동 허가 단계",
     }.get(case)
     with pytest.raises(RuntimeError, match=expected) if expected else nullcontext():
         run(

@@ -904,6 +904,11 @@ class CameraSession:
         if self.pan_tilt is not None:
             self.pan_tilt.stop()
 
+    def _fail_live_capture(self, error):
+        self.request_stop()
+        self.metrics.fail(error)
+        self.errors.put(str(error))
+
     def capture(self):
         if self.metrics.settings.get("source_type") == "video_test":
             self.capture_video()
@@ -915,28 +920,32 @@ class CameraSession:
             with camera_input(
                 self.camera, self.resolution, self.metrics.settings["requested_fps"]
             ) as capture:
-                while not self.stop.is_set():
-                    ok, frame = capture.read()
-                    if not ok:
-                        raise RuntimeError(
-                            "카메라 영상이 끊겼습니다. 연결을 확인하고 목록을 새로고침하세요."
+                try:
+                    while not self.stop.is_set():
+                        ok, frame = capture.read()
+                        if not ok:
+                            raise RuntimeError(
+                                "카메라 영상이 끊겼습니다. 연결을 확인하고 목록을 새로고침하세요."
+                            )
+                        captured = time.monotonic()
+                        frame_id = self.metrics.capture(captured, frame.shape)
+                        collector = self.collector
+                        if collector is not None and collector.submit(frame_id, captured, frame):
+                            self.metrics.retain_collection_frame(frame_id, captured, frame.shape)
+                        item = (captured, cv2.flip(frame, 0) if flip_vertical else frame)
+                        self.metrics.discard(
+                            "preview_replaced", int(put_latest(self.previews, item))
                         )
-                    captured = time.monotonic()
-                    frame_id = self.metrics.capture(captured, frame.shape)
-                    collector = self.collector
-                    if collector is not None and collector.submit(frame_id, captured, frame):
-                        self.metrics.retain_collection_frame(frame_id, captured, frame.shape)
-                    item = (captured, cv2.flip(frame, 0) if flip_vertical else frame)
-                    self.metrics.discard("preview_replaced", int(put_latest(self.previews, item)))
-                    self.metrics.discard(
-                        "tracking_replaced", int(put_latest(self.frames, (*item, frame_id)))
-                    )
-                    if self.metrics.recording is not None:
-                        self.metrics.recording.capture(frame_id, captured, item[1])
+                        self.metrics.discard(
+                            "tracking_replaced", int(put_latest(self.frames, (*item, frame_id)))
+                        )
+                        if self.metrics.recording is not None:
+                            self.metrics.recording.capture(frame_id, captured, item[1])
+                except Exception as exc:
+                    # A camera backend can block while releasing a disconnected device.
+                    self._fail_live_capture(exc)
         except Exception as exc:
-            self.metrics.fail(exc)
-            self.errors.put(str(exc))
-            self.request_stop()
+            self._fail_live_capture(exc)
         finally:
             if self.metrics.recording is not None:
                 self.metrics.recording.worker_ends.append(time.monotonic())

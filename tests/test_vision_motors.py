@@ -1021,6 +1021,62 @@ def test_camera_read_failure_and_manual_serial_handoff_share_stop_order(monkeypa
     assert [row[0] for row in port.writes] == ["HELLO", "ARM", "SET_TICKS", "DISARM"]
 
 
+@pytest.mark.parametrize("raises", [False, True], ids=["empty-read", "read-exception"])
+def test_failed_camera_stops_commands_before_driver_release(monkeypatch, raises):
+    from tools.camera_gui import CameraSession
+
+    clock, port = Clock(), Port((247, 205))
+    monkeypatch.setattr(time, "monotonic", clock)
+    with monkeypatch.context() as setup:
+        setup.setattr(threading.Thread, "start", lambda thread: None)
+        session = CameraSession(0, None, 0.65, "cpu")
+    profile = MotorProfile(200, 210, 1, 2, manual_tilt=True)
+    link = TicksLink(port, profile, clock=clock, sleep=clock.sleep)
+    link.connect()
+    worker = MotorWorker("fake", profile)
+    worker.ticks = worker._jog_confirmed = link.request("ARM")
+    worker.session = session
+    session.metrics.last_display = clock()
+    worker._jog_keys.put_nowait((clock(), 1))
+    at_release = []
+    pending_arm_write = Mock(return_value=True)
+
+    def read():
+        if raises:
+            raise OSError("camera disconnected")
+        return False, None
+
+    def release():
+        at_release.append((session.stop.is_set(), session.errors.qsize(), session.metrics.error))
+        worker._write_if_active(pending_arm_write, session=session)
+        worker._manual_cycle(link)
+
+    capture = SimpleNamespace(
+        isOpened=lambda: True, set=lambda *_: None, read=read, release=release
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "cv2",
+        SimpleNamespace(
+            CAP_ANY=0,
+            CAP_AVFOUNDATION=1,
+            CAP_PROP_FRAME_WIDTH=2,
+            CAP_PROP_FRAME_HEIGHT=3,
+            CAP_PROP_FPS=4,
+            VideoCapture=lambda *_: capture,
+        ),
+    )
+    try:
+        session.capture()
+    finally:
+        link.close()
+    error = session.errors.get_nowait()
+    assert error and at_release == [(True, 1, error)]
+    pending_arm_write.assert_not_called()
+    assert session.errors.empty() and port.closed
+    assert [row[0] for row in port.writes] == ["HELLO", "ARM", "DISARM"]
+
+
 @pytest.mark.parametrize("stop_source", ["camera", "motor"])
 @pytest.mark.parametrize("stop_first", [True, False], ids=["stop-first", "write-first"])
 def test_arm_write_and_stop_are_ordered(monkeypatch, stop_source, stop_first):
