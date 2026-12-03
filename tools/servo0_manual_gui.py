@@ -59,18 +59,28 @@ def angle_to_ticks(angle):
     return LEFT_TICKS - (angle * (LEFT_TICKS - RIGHT_TICKS) + 90) // 180
 
 
-def ask_initial_integer(title, prompt, *, parent, minvalue, maxvalue, focus_out):
+def ask_initial_integer(title, prompt, *, parent, minvalue, maxvalue, cancel_request):
     from tkinter import simpledialog, ttk
 
     class InitialValueDialog(simpledialog.Dialog):
         def body(self, master):
-            self.bind("<FocusOut>", focus_out, add="+")
+            # Tk may already report focus back inside the modal by the next idle callback.
+            def focus_out(widget, detail):
+                if widget == str(self) and detail != "NotifyInferior" and self.result is None:
+                    cancel_request()
+
+            self.tk.call("bind", self, "<FocusOut>", self.register(focus_out) + " %W %d")
+            self.bind("<Deactivate>", self.deactivated)
             ttk.Label(master, text=prompt, wraplength=360).pack()
             self.entry = ttk.Entry(master)
             self.entry.pack(fill="x")
             self.feedback = ttk.Label(master)
             self.feedback.pack()
             return self.entry
+
+        def deactivated(self, event):
+            if event.widget is self and self.result is None:
+                cancel_request()
 
         def validate(self):
             try:
@@ -591,7 +601,7 @@ class Servo0Window:
                 minvalue=minimum,
                 maxvalue=maximum,
                 parent=self.window,
-                focus_out=self.schedule_focus_check,
+                cancel_request=self.stop,
             )
             if (
                 self.init_request is request

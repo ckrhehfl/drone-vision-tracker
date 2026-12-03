@@ -1358,7 +1358,7 @@ def test_init_dialog_focus_out_cancels_old_value_but_fresh_dialog_works(motor_tk
     _, device, panel.link, panel.control = dual_connected() if dual else connected(-1)
     if dual:
         panel.range_confirmed.set(True)
-    other = tk.Toplevel(root)
+    other = tk.Tk(className="OtherFocusApp")
     field = tk.Entry(other)
     field.pack()
     root.update()
@@ -1370,9 +1370,18 @@ def test_init_dialog_focus_out_cancels_old_value_but_fresh_dialog_works(motor_tk
         )
         dialog.entry.focus_force()
         root.update()
-        if leave:
+        if leave == "focus":
             field.focus_force()
             root.update()
+            # Some window managers keep a grabbed dialog active under synthetic focus_force.
+            # Deliver the same toplevel transition explicitly when the desktop keeps the grab.
+            if other.focus_get() is not field:
+                dialog.event_generate("<FocusOut>", detail="NotifyNonlinearVirtual")
+        elif leave == "deactivate":
+            dialog.event_generate("<Deactivate>")
+        else:
+            dialog.event_generate("<FocusOut>", detail="NotifyInferior")
+        if leave:
             outcome.append(panel.init_request is None)
             dialog.entry.focus_force()
             root.update()
@@ -1380,7 +1389,7 @@ def test_init_dialog_focus_out_cancels_old_value_but_fresh_dialog_works(motor_tk
         dialog.ok()
 
     try:
-        for leave in (True, False):
+        for leave in ("focus", "deactivate", None):
             panel.window.focus_force()
             root.update()
 
@@ -1399,9 +1408,10 @@ def test_init_dialog_focus_out_cancels_old_value_but_fresh_dialog_works(motor_tk
             panel.poll()
             assert sum(c[0] == "INIT" for c in device.commands) == int(not leave)
             assert sum(c[0] == "CHANNEL" for c in device.commands) == int(dual and not leave)
-        assert outcome == [True]
+        assert outcome == [True, True]
     finally:
         panel.close()
+        other.destroy()
 
 
 def test_focus_on_pad_and_late_home_arm_require_real_key_release(motor_tk, monkeypatch):
