@@ -125,8 +125,8 @@ GUI의 실시간 YOLO 추종, 수동 지정 후 1번 상하 추종, 1번 키보�
 ```text
 HELLO,1,A1B2C3D4
 READY,1,A1B2C3D4,DISARMED,VISION_TICKS1,208,205
-LIMITS,VISION_TICKS1,80,330
-ARM,A1B2C3D4,1
+LIMITS,VISION_TICKS1,80,330,BOUNDS
+ARM,A1B2C3D4,1,80,330,200,220
 ACK,A1B2C3D4,1,ARMED,208,205
 SET_TICKS,A1B2C3D4,2,207,206
 ACK,A1B2C3D4,2,TRACK,208,205
@@ -148,12 +148,15 @@ SET_TICKS의 두 값은 정수80..330, ACK의 두 값은 마지막 확인 출력
 ```text
 HELLO,2,A1B2C3D4
 READY,2,A1B2C3D4,DISARMED,VISION_TICKS2,208,205
-LIMITS,VISION_TICKS2,80,330,100
-ARM,A1B2C3D4,1,100000,12500
+LIMITS,VISION_TICKS2,80,330,100,BOUNDS
+ARM,A1B2C3D4,1,100000,12500,80,330,200,220
 ACK,A1B2C3D4,1,ARMED,208,205
 ```
 
-마지막 LIMITS 값은 축당 최대 틱/초다. 버전 2 ARM의 마지막 두 정수는 좌우·상하 순서이며
+`BOUNDS`는 보드의 축별 범위 검사를 뜻한다. 두 버전 모두 ARM 끝에 좌우 하한·상한, 상하 하한·상한을 붙인다.
+보드는 현재 출력이 이 범위 안인지 확인하고 이후 목표와 출력에도 같은 범위를 적용한다. 고정 좌우축은 두 값을 현재 출력으로 맞춘다.
+이 기능을 보고하지 않는 이전 펌웨어는 두 축 모두 80~330틱 운용을 선택했을 때만 연결할 수 있다.
+버전 2의 LIMITS에서 `BOUNDS` 앞 값은 축당 최대 틱/초다. ARM에서 순번 다음 두 값은 좌우·상하 속도이며
 단위는 0.001틱/초, 허용 범위는 1~100000이다. GUI는 이 단위 아래의 소수 자리를 버린다.
 잘못된 속도나 형식은 구동 전에 거부한다. 50틱/초까지는 한 번에 한 틱, 이를 넘으면 최대 두 틱씩
 목표 방향으로 진행한다. 각 축의 쓰기 간격은 해당 속도로 정하며 지연 후 밀린 명령을 몰아서 쓰지 않는다.
@@ -190,10 +193,11 @@ DIAG,A1B2C3D4,1,1,32,12,121,0,82,0,330
 ### 키보드 수동 패널의 전용 펌웨어
 
 `servo0_manual_safe`와 `servo01_manual_safe`에서 같은 세션의 `HELLO`는 구동을 잠그고
-마지막 명령 순번을 보존한다. 세션이 준비된 뒤 ACK가 300ms 안에 도착하지 않으면
+마지막 명령 순번을 보존한다. 세션이 준비된 뒤 ACK가 잘못됐거나 300ms 안에 도착하지 않으면
 호스트는 연결을 닫기 전에 `STOP,<session>`을 한 번 시도한다. 송신 단절 시 보드의
 500ms watchdog이 목표 갱신을 중단한다. 마지막 PWM은 유지된다.
 
+0번 전용 스케치는 `READY` 전에 `LIMITS,<session>,<pan_min>,<pan_max>`를 보낸다.
 두 축 수동 스케치는 `READY` 전에 `LIMITS,<session>,<pan_min>,<pan_max>,<tilt_min>,<tilt_max>`를 보낸다.
 단위는 틱이다. 설치 범위가 없거나 잘못된 빌드는 출력을 잠근다. `CHANNEL`은 모션 watchdog을
 연장하지 않으며, 구동 중 새 `ARM`이 오면 잠근다. 장착별 범위는 [수동 펌웨어 안내](../firmware/README.md)에 따른다.

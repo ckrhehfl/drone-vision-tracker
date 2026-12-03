@@ -253,3 +253,42 @@ def test_controller_to_real_vision_sketch_tracks_both_axes_and_holds(
         assert device.state() == (pan, tilt, 0, 4)
     finally:
         link.close()
+
+
+@pytest.mark.parametrize("fixed_pan", [False, True])
+@pytest.mark.parametrize("outside", [199, 221])
+def test_host_and_sketch_enforce_the_same_bounds(firmware_port, fixed_pan, outside):
+    from tools.vision_motors import MotorProfile, TicksLink
+
+    link = TicksLink(
+        firmware_port, MotorProfile(tilt_min=200, tilt_max=220, tilt_only=fixed_pan, tilt_rate=2)
+    )
+    link.connect()
+    link.request("ARM")
+    for limit in (200, 220):
+        link.request("SET_TICKS", 208, limit)
+        firmware_port.exchange("@TICK,50")
+        link.request("HOLD")
+    before = firmware_port.state()[:2]
+    command = f"SET_TICKS,{link.token},{link.sequence + 1},208,{outside}"
+    assert b"OUT_OF_RANGE" in firmware_port.exchange(command)
+    firmware_port.exchange("@TICK,100")
+    assert firmware_port.state() == (*before, 0, 4)
+    if fixed_pan:
+        link.sequence += 1
+        link.request("DISARM")
+        link.request("ARM")
+        assert b"OUT_OF_RANGE" in firmware_port.exchange(
+            f"SET_TICKS,{link.token},{link.sequence + 1},209,205"
+        )
+        assert firmware_port.state() == (*before, 0, 4)
+
+
+@pytest.mark.parametrize(
+    "bounds",
+    ["", ",80,330,206,220", ",209,209,200,220", ",80,330,220,200", ",80,4294967296,200,220"],
+)
+def test_sketch_rejects_missing_invalid_or_incompatible_arm_bounds(firmware_port, bounds):
+    firmware_port.exchange("HELLO,1,ABCDEF12")
+    assert b"ERR,ABCDEF12,1," in firmware_port.exchange("ARM,ABCDEF12,1" + bounds)
+    assert firmware_port.state() == (208, 205, 0, 4)

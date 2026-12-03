@@ -99,7 +99,7 @@ python tools/check_design_package.py
 
 ## 개발 검증
 
-Python 3.11.0에서 `python -m venv .venv`로 환경을 만들고 활성화한 뒤 실행합니다.
+Python 3.11.0에서 `python -m venv .venv`로 환경을 만들고 활성화합니다. 전체 검사에는 C++ 컴파일러, Arduino CLI 1.5.1, `arduino:avr@1.8.8`, `PCA9685_RT@0.7.4`가 필요합니다. [설치 명령](docs/pan0-motor-test.md)
 
 ```bash
 python -m pip install -r requirements-dev.txt

@@ -54,6 +54,8 @@ A/D 또는 ←/→와 W/S 또는 ↑/↓를 함께 누르면 두 축이 동시�
 
 ## `servo0_manual_safe.ino`를 이용한 조작
 
+`servo0_manual_safe`의 기본 빌드는 출력을 잠근다. 설치를 검증한 뒤 `SERVO0_HARDWARE_ENABLED=1`, `SERVO0_PAN_MIN_TICKS`, `SERVO0_PAN_MAX_TICKS`를 함께 지정한 빌드만 그 범위 안에서 초기화와 이동을 허용한다. GUI의 연결 상태에 보드가 보고한 범위가 표시된다.
+
 `servo0_manual_safe/servo0_manual_safe.ino`는 사용자가 제공한
 `servo0_manual.ino` 예제의 0번 채널 범위와
 방향을 사용한다. 기존 스케치는 Uno가 리셋될 때 205틱을 출력할 수 있다. 서보 외부 전원을 끈

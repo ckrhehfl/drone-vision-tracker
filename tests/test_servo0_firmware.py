@@ -132,6 +132,31 @@ void command(const char *text) {
 
 int main(int argc, char **argv) {
     assert(argc == 2);
+    if (!strcmp(argv[1], "locked")) {
+        setup(); command("HELLO,ABCDEF12"); command("INIT,ABCDEF12,1,90");
+        assert(!ready && !armed && fakeOff == 0x1000 && pwmWrites == 0);
+        return 0;
+    }
+    if (!strcmp(argv[1], "narrow")) {
+        setup(); command("HELLO,ABCDEF12");
+        assert(Serial.output.find("LIMITS,ABCDEF12,200,208") != std::string::npos);
+        command("INIT,ABCDEF12,1,0"); assert(!armed && pwmWrites == 0);
+        command("INIT,ABCDEF12,2,90"); command("ARM,ABCDEF12,3");
+        command("STEP,ABCDEF12,4,+"); assert(armed && destinationTicks == 208);
+        command("STEP,ABCDEF12,5,-"); assert(armed && destinationTicks == 200);
+        command("SET,ABCDEF12,6,180"); assert(!armed && pwmWrites == 1 && fakeOff == 205);
+        return 0;
+    }
+    if (!strcmp(argv[1], "rearm")) {
+        setup(); command("HELLO,ABCDEF12"); command("INIT,ABCDEF12,1,90");
+        command("ARM,ABCDEF12,2"); unsigned long lease = lastCommand;
+        fakeTime += 400; command("ARM,ABCDEF12,3");
+        assert(!armed && lastCommand == lease);
+        assert(Serial.output.find("ALREADY_ARMED") != std::string::npos);
+        fakeTime += 400; command("STEP,ABCDEF12,4,+"); assert(!armed && pwmWrites == 1);
+        command("ARM,ABCDEF12,5"); command("STEP,ABCDEF12,6,+"); fakeTime += STEP_MS; loop();
+        assert(armed && pwmWrites == 2 && fakeOff == 206); return 0;
+    }
     if (!strcmp(argv[1], "replayed-handshake")) {
         setup(); command("HELLO,ABCDEF12"); command("INIT,ABCDEF12,1,90");
         command("ARM,ABCDEF12,2"); command("SET,ABCDEF12,3,180");
@@ -289,7 +314,8 @@ int main(int argc, char **argv) {
 """
 
 
-def test_actual_sketch_keeps_output_locked_across_startup_timeout_and_reset(tmp_path):
+@pytest.mark.parametrize("limits", [None, (210, 200), (70, 330), (200, 208), (80, 330)])
+def test_actual_sketch_keeps_output_locked_across_startup_timeout_and_reset(tmp_path, limits):
     compiler = shutil.which("c++") or shutil.which("g++") or shutil.which("clang++")
     if compiler is None:
         pytest.skip("C++ compiler is unavailable for the host sketch test")
@@ -302,6 +328,15 @@ def test_actual_sketch_keeps_output_locked_across_startup_timeout_and_reset(tmp_
         [
             compiler,
             "-std=c++17",
+            *(
+                []
+                if limits is None
+                else [
+                    "-DSERVO0_HARDWARE_ENABLED=1",
+                    f"-DSERVO0_PAN_MIN_TICKS={limits[0]}",
+                    f"-DSERVO0_PAN_MAX_TICKS={limits[1]}",
+                ]
+            ),
             "-I",
             str(tmp_path),
             "-I",
@@ -314,7 +349,12 @@ def test_actual_sketch_keeps_output_locked_across_startup_timeout_and_reset(tmp_
         capture_output=True,
         text=True,
     )
+    if limits != (80, 330):
+        scenario = "narrow" if limits == (200, 208) else "locked"
+        subprocess.run([str(binary), scenario], check=True)
+        return
     for scenario in (
+        "rearm",
         "normal",
         "replayed-handshake",
         "range",
@@ -350,8 +390,8 @@ def test_single_registered_sketch_compiles_without_the_other(tmp_path, monkeypat
     monkeypatch.setattr("tools.ci.subprocess.check_output", cli_output)
     monkeypatch.setattr("tools.ci.subprocess.run", lambda args, **_kwargs: commands.append(args))
     check_firmware(tmp_path)
-    assert len(commands) == 1
-    assert commands[0][-1] == str(sketch.parent)
+    assert len(commands) == 2 and all(cmd[-1] == str(sketch.parent) for cmd in commands)
+    assert any("-DSERVO0_HARDWARE_ENABLED=1" in arg for arg in commands[1])
 
 
 DUAL_PCA_HEADER = r"""
@@ -425,6 +465,24 @@ int main(int argc, char **argv) {
         assert(!ready && !armed && pwmWrites == 0 && offs[0] == 0x1000 && offs[1] == 0x1000);
         return 0;
     }
+    if (!strcmp(argv[1], "short-jog")) {
+        setup(); command("HELLO,ABCDEF12"); command("INIT,ABCDEF12,1,90");
+        command("CHANNEL,ABCDEF12,2,1"); command("INIT,ABCDEF12,3,205"); command("ARM,ABCDEF12,4");
+        command("PAIR,ABCDEF12,5,++");
+        for (int i = 0; i < 3; ++i) { fakeTime += STEP_MS; loop(); }
+        assert(armed && offs[0] == 208 && offs[1] == 208);
+        command("PAIR,ABCDEF12,6,+-");
+        for (int i = 0; i < 8; ++i) {
+            fakeTime += STEP_MS; loop(); assert(offs[0] == 208 && offs[1] >= 200);
+        }
+        assert(armed && offs[1] == 200);
+        command("PAIR,ABCDEF12,7,-+");
+        for (int i = 0; i < 8; ++i) { fakeTime += STEP_MS; loop(); }
+        assert(armed && offs[0] == 200 && offs[1] == 208);
+        command("STEP,ABCDEF12,8,-");
+        for (int i = 0; i < 8; ++i) { fakeTime += STEP_MS; loop(); }
+        assert(armed && offs[0] == 200 && offs[1] == 200); return 0;
+    }
     if (!strcmp(argv[1], "profile-narrow")) {
         setup(); command("HELLO,ABCDEF12");
         assert(Serial.output.find("LIMITS,ABCDEF12,195,215,200,220") != std::string::npos);
@@ -435,10 +493,10 @@ int main(int argc, char **argv) {
         command("PAIR,ABCDEF12,7,++"); fakeTime += STEP_MS; loop();
         assert(armed && offs[0] == 206 && offs[1] == 211);
         command("PAIR,ABCDEF12,8,-+"); fakeTime += STEP_MS; loop();
-        assert(!armed && offs[0] == 206 && offs[1] == 211 && pwmWrites == 4);
-        command("CHANNEL,ABCDEF12,9,0"); command("ARM,ABCDEF12,10");
+        assert(armed && offs[0] == 205 && offs[1] == 212 && pwmWrites == 6);
+        command("CHANNEL,ABCDEF12,9,0");
         command("SET,ABCDEF12,11,180"); fakeTime += STEP_MS; loop();
-        assert(!armed && pwmWrites == 4);
+        assert(!armed && pwmWrites == 6);
         return 0;
     }
     if (!strcmp(argv[1], "nonmotion-lease")) {
@@ -739,6 +797,7 @@ def test_dual_firmware_isolates_channels_and_enforces_tilt_test_range(dual_firmw
         (True, (195, 215, 220, 200), "profile-locked"),
         (True, (195, 331, 200, 220), "profile-locked"),
         (True, (195, 215, 200, 220), "profile-narrow"),
+        (True, (200, 208, 200, 208), "short-jog"),
     ],
 )
 def test_dual_outputs_require_the_installed_combined_range(

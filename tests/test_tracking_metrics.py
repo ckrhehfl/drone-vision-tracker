@@ -19,7 +19,7 @@ def test_fps_counts_completed_work_and_unique_frames_then_expires(clock):
     metrics = SessionMetrics()
     for at in (0.1, 0.2, 0.3):
         metrics.capture(at, (100, 100, 3))
-    metrics.processed(0.1, 0.2, 0.4, None, "재검색")
+    metrics.processed(1, 0.1, 0.2, 0.4, None, "재검색")
     metrics.displayed(0.3, 0.4)
     metrics.displayed(0.3, 0.5)
     metrics.discard("tracking_replaced", 2)
@@ -65,8 +65,8 @@ def test_record_limit_is_explicit_and_does_not_stop_runtime_measurement(clock, m
     monkeypatch.setattr("tools.tracking_metrics.MAX_RECORDS", 2)
     metrics = SessionMetrics()
     assert [metrics.capture(at, (100, 100)) for at in (0.1, 0.2, 0.3)] == [1, 2, 3]
-    metrics.processed(0.1, 0.1, 0.2, (1, 2, 20, 30, 0.9), "ViT")
-    metrics.processed(0.3, 0.3, 0.4, None, "재검색")
+    metrics.processed(1, 0.1, 0.1, 0.2, (1, 2, 20, 30, 0.9), "ViT")
+    metrics.processed(3, 0.3, 0.3, 0.4, None, "재검색")
     clock[0] = 0.5
     metrics.finish()
     report = metrics.report()
@@ -97,7 +97,7 @@ def video_trial(clock):
     for index in range(4):
         at = index * 100 + 0.1  # Includes long pauses and slow offline processing.
         metrics.capture(at, (100, 100), video_time_s=index * 0.1)
-        metrics.processed(at, at, at + 2, target if index in (0, 3) else None, "YOLO")
+        metrics.processed(index + 1, at, at, at + 2, target if index in (0, 3) else None, "YOLO")
     clock[0] = 400
     metrics.finish()
     truth = {
@@ -152,7 +152,7 @@ def trial(clock):
         at = number / 10
         metrics.capture(at, (100, 100, 3))
         if number != 2:
-            metrics.processed(at, at + 0.01, at + 0.02, predictions.get(number), "test")
+            metrics.processed(number, at, at + 0.01, at + 0.02, predictions.get(number), "test")
     clock[0] = 1.0
     metrics.finish()
     record = metrics.report()
@@ -235,7 +235,7 @@ def test_invalid_or_partial_evidence_never_produces_accuracy(trial, case):
     elif case == "order":
         record["frames"][1]["frame_id"] = 1
     elif case == "time":
-        record["frames"][1]["timestamp_s"] = 0.1
+        record["frames"][1]["timestamp_s"] = 0.05
     elif case == "complete":
         record["frames"][0]["completed_s"] = 0
     elif case == "unprocessed":
@@ -284,9 +284,9 @@ def test_cli_outputs_machine_readable_result_and_rejects_bad_json(trial, tmp_pat
 def test_save_first_complete_performance_window_for_long_run(clock):
     metrics = SessionMetrics()
     for at, latency in [(0.1, 0.01), (2.0, 0.01), (200.0, 0.15)]:
-        metrics.capture(at, (100, 100))
+        frame_id = metrics.capture(at, (100, 100))
         clock[0] = at + latency
-        metrics.processed(at, at, clock[0], None, "재검색")
+        metrics.processed(frame_id, at, at, clock[0], None, "재검색")
     report = metrics.report()
     assert report["initial_performance"]["counts"]["process"] == 2
     assert report["initial_performance"]["host_latency_ms"]["p95"] == pytest.approx(10)

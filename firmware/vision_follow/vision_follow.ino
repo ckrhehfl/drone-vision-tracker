@@ -10,6 +10,7 @@ const byte ADDRESS = 0x40;
 const int MIN_TICKS = 80, MAX_TICKS = 330;
 const unsigned long WATCHDOG_MS = 500, WRITE_MARGIN_MS = 60;
 const uint32_t LEGACY_STEP_US = 50000, MAX_RATE_MILLI = 100000;
+int lower[2], upper[2];  // Accepted only at ARM, before enabling any output update.
 int outputTicks[2] = {-1, -1}, targetTicks[2] = {-1, -1};
 unsigned long lastMotion = 0;
 uint32_t stepIntervalUs[2], lastCheckUs[2], lastWriteUs[2];
@@ -59,7 +60,7 @@ void disarm() {
 void expire() { if (armed && millis() - lastMotion >= WATCHDOG_MS) disarm(); }
 void output(byte channel, int ticks) {
   uint32_t checkStarted = micros();
-  if (ticks < MIN_TICKS || ticks > MAX_TICKS || !configured(0x0C) || !outputsMatch()) {
+  if (ticks < lower[channel] || ticks > upper[channel] || !configured(0x0C) || !outputsMatch()) {
     fault(); return;
   }
   if (!armed || millis() - lastMotion >= WATCHDOG_MS - WRITE_MARGIN_MS) {
@@ -130,9 +131,9 @@ void setup() {
 void handle(char *line) {
   expire();
   char original[97]; strcpy(original, line);
-  char *fields[5] = {line}; byte count = 1;
+  char *fields[9] = {line}; byte count = 1;
   for (char *p = line; *p; ++p) if (*p == ',') {
-    if (count == 5) { disarm(); response("ERR", "UNKNOWN", 0, "BAD_FORMAT", false); return; }
+    if (count == 9) { disarm(); response("ERR", "UNKNOWN", 0, "BAD_FORMAT", false); return; }
     *p = 0; fields[count++] = p + 1;
   }
   if (count == 3 && !strcmp(fields[0], "HELLO") && token(fields[2])) {
@@ -148,7 +149,7 @@ void handle(char *line) {
     Serial.print(ready ? F(",DISARMED,") : F(",LOCKED,"));
     Serial.print(rateProtocol ? F("VISION_TICKS2,") : F("VISION_TICKS1,"));
     Serial.print(outputTicks[0]); Serial.print(','); Serial.println(outputTicks[1]);
-    Serial.println(rateProtocol ? F("LIMITS,VISION_TICKS2,80,330,100") : F("LIMITS,VISION_TICKS1,80,330")); return;
+    Serial.println(rateProtocol ? F("LIMITS,VISION_TICKS2,80,330,100,BOUNDS") : F("LIMITS,VISION_TICKS1,80,330,BOUNDS")); return;
   }
   uint32_t seq;
   if (count < 3 || !token(fields[1]) || !number(fields[2], seq) || !seq) {
@@ -178,11 +179,21 @@ void handle(char *line) {
   }
   if (!strcmp(fields[0], "ARM")) {
     if (armed) { disarm(); response("ERR", session, seq, "ALREADY_ARMED", true); return; }
-    if (count != (rateProtocol ? 5 : 3)) { response("ERR", session, seq, "BAD_FORMAT", true); return; }
+    const byte boundsAt = rateProtocol ? 5 : 3;
+    if (count != boundsAt + 4) { response("ERR", session, seq, "BAD_FORMAT", true); return; }
     uint32_t rates[2];
     if (rateProtocol && (!number(fields[3], rates[0]) || !number(fields[4], rates[1]) ||
         !rates[0] || rates[0] > MAX_RATE_MILLI || !rates[1] || rates[1] > MAX_RATE_MILLI)) {
       response("ERR", session, seq, "BAD_RATE", true); return;
+    }
+    for (byte ch = 0; ch < 2; ++ch) {
+      uint32_t low, high;
+      if (!number(fields[boundsAt + 2 * ch], low) || !number(fields[boundsAt + 2 * ch + 1], high) ||
+          low < MIN_TICKS || high > MAX_TICKS || low > high || (ch == 1 && low == high) ||
+          low > (uint32_t)outputTicks[ch] || high < (uint32_t)outputTicks[ch]) {
+        response("ERR", session, seq, "OUT_OF_RANGE", true); return;
+      }
+      lower[ch] = low; upper[ch] = high;
     }
     for (byte ch = 0; ch < 2; ++ch) {
       // Above 50 ticks/s one 50 Hz PWM frame can carry a two-tick step.
@@ -205,7 +216,8 @@ void handle(char *line) {
   }
   uint32_t pan, tilt;
   if (count == 5 && !strcmp(fields[0], "SET_TICKS") && number(fields[3], pan) && number(fields[4], tilt)) {
-    if (pan < MIN_TICKS || pan > MAX_TICKS || tilt < MIN_TICKS || tilt > MAX_TICKS) {
+    if (pan < (uint32_t)lower[0] || pan > (uint32_t)upper[0] ||
+        tilt < (uint32_t)lower[1] || tilt > (uint32_t)upper[1]) {
       disarm(); response("ERR", session, seq, "OUT_OF_RANGE", true); return;
     }
     targetTicks[0] = pan; targetTicks[1] = tilt; lastMotion = millis();

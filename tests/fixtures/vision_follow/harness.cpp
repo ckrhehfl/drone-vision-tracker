@@ -22,7 +22,7 @@ void initialize(int pan = 208, int tilt = 205) {
 void start() {
   setup(); send("HELLO,1,ABCDEF12");
   assert(ready && !armed && pwmWrites == 0);
-  send("ARM,ABCDEF12,1"); assert(armed && registers_[1] == 12 && pwmWrites == 0);
+  send("ARM,ABCDEF12,1,80,330,80,330"); assert(armed && registers_[1] == 12 && pwmWrites == 0);
 }
 void tick(unsigned ms) {
   while (ms) { unsigned dt = ms < 10 ? ms : 10; fakeTime += dt; ms -= dt; loop(); }
@@ -54,14 +54,14 @@ int main(int argc, char **argv) {
       int seq = 0;
       for (const auto *suffix : {"", ",100000", ",0,100000", ",100000,100001",
                                  ",100001,1", ",99999,1.5", ",4294967296,1"}) {
-        send("ARM,ABCDEF12," + std::to_string(++seq) + suffix);
+        send("ARM,ABCDEF12," + std::to_string(++seq) + suffix + ",80,330,80,330");
         assert(!armed && registers_[1] == 4 && pwmWrites == 0);
         assert(previousReply == std::string("ERR,ABCDEF12,") + std::to_string(seq) +
                (seq <= 2 ? ",BAD_FORMAT" : ",BAD_RATE"));
       }
       return 0;
     }
-    send("ARM,ABCDEF12,1,100000,100000");
+    send("ARM,ABCDEF12,1,100000,100000,80,330,80,330");
     assert(armed && registers_[1] == 12 && pwmWrites == 0);
     send("SET_TICKS,ABCDEF12,2,330,80");
     if (mode == "rate-slow-check") {
@@ -79,7 +79,7 @@ int main(int argc, char **argv) {
     } else if (mode == "rate-legacy") {
       tick(20); send("HELLO,1,12345678");
       assert(!armed && registers_[1] == 4); maxVisibleStep = 1;
-      send("ARM,12345678,1"); send("SET_TICKS,12345678,2,330,80");
+      send("ARM,12345678,1,80,330,80,330"); send("SET_TICKS,12345678,2,330,80");
       tick(49); assert(pwmWrites == 2); tick(1);
       assert(visible[0] == 257 && visible[1] == 253);
     } else if (mode.rfind("rate-fail", 0) == 0) {
@@ -116,7 +116,7 @@ int main(int argc, char **argv) {
         std::to_string(registers_[12] | (uint16_t(registers_[13]) << 8));
       assert(Serial.output.find(expected + "\n") != std::string::npos);
     }
-    if (!wasReady) { send("ARM,ABCDEF12,2"); assert(!armed && pwmWrites == 0); }
+    if (!wasReady) { send("ARM,ABCDEF12,2,80,330,80,330"); assert(!armed && pwmWrites == 0); }
     return 0;
   }
   if (mode == "disabled" || mode == "full-off" || mode == "bad-mode" || mode == "bad-clock" || mode == "bad-tick") {
@@ -124,7 +124,7 @@ int main(int argc, char **argv) {
     if (mode == "bad-mode") registers_[1] = 12;
     if (mode == "bad-clock") registers_[0xFE] = 30;
     if (mode == "bad-tick") registers_[12] = 79;
-    setup(); send("HELLO,1,ABCDEF12"); send("ARM,ABCDEF12,1");
+    setup(); send("HELLO,1,ABCDEF12"); send("ARM,ABCDEF12,1,80,330,80,330");
     assert(!ready && !armed && pwmWrites == 0); return 0;
   }
   if (mode == "endpoints") initialize(80, 330);
@@ -155,7 +155,7 @@ int main(int argc, char **argv) {
     int writes = pwmWrites; tick(500); assert(pwmWrites == writes);
   } else if (mode == "rearm") {
     send("SET_TICKS,ABCDEF12,2,80,330");
-    send("ARM,ABCDEF12,3"); assert(!armed && targetTicks[0] == outputTicks[0]);
+    send("ARM,ABCDEF12,3,80,330,80,330"); assert(!armed && targetTicks[0] == outputTicks[0]);
     tick(100); assert(pwmWrites == 0 && registers_[1] == 4);
   } else if (mode == "session" || mode == "stale" || mode == "malformed" || mode == "overflow") {
     send("SET_TICKS,ABCDEF12,2,80,330");
@@ -190,7 +190,7 @@ int main(int argc, char **argv) {
     assert(Serial.output.find("NOT_ARMED") != std::string::npos);
   } else if (mode == "hello") {
     send("SET_TICKS,ABCDEF12,2,80,330"); send("HELLO,1,ABCDEF12");
-    send("ARM,ABCDEF12,1"); assert(!armed && pwmWrites == 0);
+    send("ARM,ABCDEF12,1,80,330,80,330"); assert(!armed && pwmWrites == 0);
   } else assert(false);
   return 0;
 }

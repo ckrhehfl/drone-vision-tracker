@@ -29,6 +29,7 @@ class Port:
         self.closed, self.drop, self.bad = False, None, None
         self.magic = None
         self.legacy = False
+        self.bounds = True
         self.state = "DISARMED"
         self.diagnostic = "1,32,4,121,0,208,0,205"
         self.diagnostic_error = None
@@ -45,7 +46,9 @@ class Port:
             magic = self.magic or f"VISION_TICKS{version}"
             response = (
                 f"READY,{version},{token},{self.state},{magic},{self.ticks[0]},{self.ticks[1]}\n"
-                f"LIMITS,{magic},80,330" + (",100" if version == "2" else "")
+                f"LIMITS,{magic},80,330"
+                + (",100" if version == "2" else "")
+                + (",BOUNDS" if self.bounds and not self.legacy else "")
             )
             if self.legacy and version == "2":
                 response = f"ERR,{token},0,UNSUPPORTED_VERSION"
@@ -159,7 +162,7 @@ def test_old_board_accepts_existing_two_axis_settings_without_arming_on_connect(
 def test_wire_rate_preserves_full_thousandths_and_truncates_smaller_digits(tilt_rate):
     link, port, _ = connected(profile=MotorProfile(pan_rate=100, tilt_rate=tilt_rate))
     link.request("ARM")
-    assert port.writes[-1] == ["ARM", link.token, "1", "100000", "1001"]
+    assert port.writes[-1] == ["ARM", link.token, "1", "100000", "1001", "80", "330", "80", "330"]
 
 
 def test_faster_profile_requires_matching_rate_capability():
@@ -1098,3 +1101,21 @@ def test_worker_connection_arm_stop_and_fault_are_separate(mode, monkeypatch):
 def test_worker_constructor_does_not_open_serial_or_start_a_thread():
     worker = MotorWorker("fake", MotorProfile(), serial_factory=lambda _: pytest.fail("opened"))
     assert not worker.alive() and worker.controller is None
+
+
+@pytest.mark.parametrize("legacy_version", [False, True])
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"tilt_min": 200, "tilt_max": 220},
+        {"tilt_only": True, "tilt_rate": 2},
+        {"manual_tilt": True, "tilt_rate": 2},
+    ],
+)
+def test_uncapable_firmware_cannot_widen_requested_bounds(legacy_version, options):
+    clock, port = Clock(), Port()
+    port.bounds, port.legacy = False, legacy_version
+    link = TicksLink(port, MotorProfile(**options), clock=clock, sleep=clock.sleep)
+    with pytest.raises(RuntimeError, match="축별 운용 범위"):
+        link.connect()
+    assert not link.connected and all(w[0] == "HELLO" for w in port.writes)

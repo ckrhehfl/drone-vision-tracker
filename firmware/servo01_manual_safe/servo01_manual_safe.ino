@@ -414,11 +414,9 @@ void handleCommand(char *line) {
     }
     for (byte channel = 0; channel < 2; channel++) {
       char direction = parts[3][channel];
-      int lo = channel == PAN_CHANNEL ? PAN_RIGHT_TICKS : TILT_MIN_TICKS;
-      int hi = channel == PAN_CHANNEL ? PAN_LEFT_TICKS : TILT_MAX_TICKS;
       int offset = direction == '+' ? JOG_TICKS : direction == '-' ? -JOG_TICKS : 0;
       next[channel] = direction == '0' ? channelTicks[channel] :
-                      constrain(channelTicks[channel] + offset, lo, hi);
+                      constrain(channelTicks[channel] + offset, (int)profileMin[channel], (int)profileMax[channel]);
       if (next[channel] >= 0 && !insideProfile(channel, next[channel])) {
         stopMotion(); reply("ERR", sequence, "LIMIT"); return;
       }
@@ -430,10 +428,9 @@ void handleCommand(char *line) {
   }
   if (count == 4 && strcmp(parts[0], "STEP") == 0 &&
       (strcmp(parts[3], "+") == 0 || strcmp(parts[3], "-") == 0)) {
-    int minTicks = activeChannel == PAN_CHANNEL ? PAN_RIGHT_TICKS : TILT_MIN_TICKS;
-    int maxTicks = activeChannel == PAN_CHANNEL ? PAN_LEFT_TICKS : TILT_MAX_TICKS;
     holdTargets();
-    int next = constrain(targetTicks + (parts[3][0] == '+' ? JOG_TICKS : -JOG_TICKS), minTicks, maxTicks);
+    int next = constrain(targetTicks + (parts[3][0] == '+' ? JOG_TICKS : -JOG_TICKS),
+                         (int)profileMin[activeChannel], (int)profileMax[activeChannel]);
     if (!insideProfile(activeChannel, next)) { stopMotion(); reply("ERR", sequence, "LIMIT"); return; }
     destinationTicks[activeChannel] = next;
     lastCommand = millis();

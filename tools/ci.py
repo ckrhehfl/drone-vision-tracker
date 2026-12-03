@@ -57,6 +57,13 @@ def check_firmware(root: Path) -> None:
             ),
         )
         vision_builds = (("disabled", ""), ("enabled", "-DVISION_HARDWARE_ENABLED=1"))
+        single_manual_builds = (
+            ("disabled", ""),
+            (
+                "synthetic-profile",
+                "-DSERVO0_HARDWARE_ENABLED=1 -DSERVO0_PAN_MIN_TICKS=200 -DSERVO0_PAN_MAX_TICKS=208",
+            ),
+        )
         dual_manual_builds = (
             ("disabled", ""),
             (
@@ -71,6 +78,7 @@ def check_firmware(root: Path) -> None:
             builds = {
                 pan0: pan0_builds,
                 vision: vision_builds,
+                root / "firmware/servo0_manual_safe/servo0_manual_safe.ino": single_manual_builds,
                 dual_manual: dual_manual_builds,
             }.get(source, (("manual", ""),))
             for name, flags in builds:

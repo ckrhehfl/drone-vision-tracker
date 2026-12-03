@@ -141,7 +141,7 @@ def test_camera_capture_flips_rows_once_for_preview_and_tracking(monkeypatch, re
     session.capture()
     preview, tracked = session.previews.get_nowait(), session.frames.get_nowait()
     assert session.errors.empty() and flips == [(original, 0)]
-    assert preview is tracked and preview[1].rows == ((3, 4), (1, 2))
+    assert tracked == (*preview, 1) and preview[1].rows == ((3, 4), (1, 2))
     assert samples == [(1, original)] and original.rows == ((1, 2), (3, 4))
     assert len(session.metrics.frames) == min(record_limit, 1)
 
@@ -1196,7 +1196,7 @@ def test_manual_worker_motion_recovery_and_reset(monkeypatch, manual_appearance,
             session.selections.put(None)
         if len(frames) == 4:
             session.stop.set()
-        return time.monotonic(), frame
+        return time.monotonic(), frame, len(frames)
 
     def motion(before, current, previous, threshold):
         motion_calls.append((before, current, previous))
@@ -1275,7 +1275,7 @@ def test_manual_worker_uses_vit_and_clears_its_state(monkeypatch, manual_appeara
             if reset == "clear":
                 session.selections.put(None)
             session.stop.set()
-        return time.monotonic(), frame
+        return time.monotonic(), frame, len(frames)
 
     def detection(current_tracker, frame, threshold):
         observations.append((current_tracker, frame, threshold))
@@ -1353,7 +1353,7 @@ def test_manual_worker_reacquires_after_leaving_frame(
             if reset == "clear":
                 session.selections.put(None)
             session.stop.set()
-        return clock.now, frame
+        return clock.now, frame, frames.index(frame) + 1
 
     def motion(before, frame, box, threshold):
         motions.append((before, frame))
@@ -1466,7 +1466,7 @@ def test_manual_worker_does_not_remember_invalid_appearance(
         clock.now, frame = next(remaining)
         if frame is frames[-1]:
             session.stop.set()
-        return clock.now, frame
+        return clock.now, frame, frames.index(frame) + 1
 
     def motion(before, frame, previous, threshold):
         if frame is frames[-1]:
@@ -1712,7 +1712,7 @@ def test_manual_worker_rejects_background_and_unconfirmed_or_expired_candidate(
         if frame.name == "clear":
             session.selections.put(None)
             session.stop.set()
-        return clock.now, frame
+        return clock.now, frame, frames.index(frame) + 1
 
     def search(frame, sample, threshold, region, **kwargs):
         assert sample is patch
@@ -1794,7 +1794,7 @@ def test_manual_worker_skips_search_when_target_colors_are_absent(monkeypatch, m
 
     def get(timeout):
         session.stop.set()
-        return 10.1, Frame()
+        return 10.1, Frame(), 1
 
     def unexpected(*args, **kwargs):
         raise AssertionError("background-only frame must not run broad appearance search")
@@ -1878,8 +1878,7 @@ def test_worker_records_stale_skips_and_completed_missing_observations(monkeypat
     )
     frame = SimpleNamespace(shape=(100, 100, 3))
     pending = [(0.1, frame), (1.0, frame)]
-    for at, image in pending:
-        session.metrics.capture(at, image.shape)
+    pending = [(at, img, session.metrics.capture(at, img.shape)) for at, img in pending]
     now[0] = 1.0
 
     def get(timeout):
@@ -1942,7 +1941,7 @@ def test_manual_tracking_uses_frame_capture_time_for_motor_freshness(
             session.stop.set()
             raise queue.Empty from None
         now[0] = captured + age
-        return captured, frame
+        return captured, frame, session.metrics.capture(captured, frame.shape)
 
     def publish(channel, result):
         commands.append((result[2], controller.snapshot()))
@@ -2043,7 +2042,7 @@ def test_gui_saves_metadata_and_evaluates_complete_truth(monkeypatch, camera_con
     app = camera_controls
     app.metrics = SessionMetrics()
     app.metrics.capture(0.1, (100, 100))
-    app.metrics.processed(0.1, 0.11, 0.12, (10, 10, 30, 30, 0.9), "ViT")
+    app.metrics.processed(1, 0.1, 0.11, 0.12, (10, 10, 30, 30, 0.9), "ViT")
     now[0] = 0.2
     app.metrics.finish()
     record_path, truth_path = tmp_path / "measurement.json", tmp_path / "truth.json"
@@ -2439,7 +2438,7 @@ def test_yolo_switches_to_native_crop_and_keeps_camera_coordinates(
         captured += 1 / 30
         if count == 4:
             session.stop.set()
-        return captured, Frame((height, width, 3))
+        return captured, Frame((height, width, 3)), count
 
     session.frames = SimpleNamespace(get=get)
     session.process()
@@ -2534,7 +2533,7 @@ def run_yolo_frames(monkeypatch):
             if len(row) > 4:
                 clock.now += row[4]  # Age this input before inference.
             session.video_timestamp, session.video_progress = observed, (observed, index + 1)
-            session.metrics.capture(
+            frame_id = session.metrics.capture(
                 captured, shape, **({"video_time_s": observed} if video else {})
             )
             frame = Frame(shape, boxes)
@@ -2549,7 +2548,7 @@ def run_yolo_frames(monkeypatch):
             index += 1
             if index == len(rows):
                 session.stop.set()
-            return captured, frame
+            return captured, frame, frame_id
 
         def predict(frame, **kwargs):
             assert kwargs["device"] == ("0" if device == "cuda" else device)
@@ -4014,7 +4013,7 @@ def test_video_pipeline_processes_every_frame_pauses_and_finishes_after_final_di
     assert first[6].rows == (("bottom", "top") if flip_vertical else ("top", "bottom"))
     assert first[7] == (0.0, 1)
     session.paused.set()
-    session.video_displayed = first[0]
+    session.video_displayed = first[7][1]
     session.display_ack.set()
     with pytest.raises(queue.Empty):
         session.results.get(timeout=0.08)
@@ -4023,7 +4022,7 @@ def test_video_pipeline_processes_every_frame_pauses_and_finishes_after_final_di
         result = session.results.get(timeout=2)
         assert result[2] == expected and result[6].shape == (100, 100, 3)
         assert not session.stop.is_set()  # EOF cannot discard the final result.
-        session.video_displayed = result[0]
+        session.video_displayed = result[7][1]
         session.display_ack.set()
     for thread in session.threads:
         thread.join(timeout=2)
@@ -4064,7 +4063,7 @@ def test_video_display_ack_wakes_immediately_and_stale_ack_cannot_skip_frame(mon
         waits.append(timeout)
         assert len(waits) <= 2
         if len(waits) == 2:
-            session.video_displayed = published[0][0]
+            session.video_displayed = published[0][2]
         return True  # The first notification belongs to an older frame.
 
     session.display_ack = SimpleNamespace(wait=wait, clear=lambda: clears.append(True))
@@ -4108,7 +4107,7 @@ def test_video_errors_and_stop_release_file_and_never_claim_full_completion(vide
             result = session.results.get(timeout=0.1)
             if failure == "stop":
                 session.stop.set()
-            session.video_displayed = result[0]
+            session.video_displayed = result[7][1]
             session.display_ack.set()
         except queue.Empty:
             assert session.stop.is_set() or session.alive()
@@ -4639,7 +4638,7 @@ def test_video_poll_keeps_exact_frame_while_paused_and_restores_controls_at_eof(
         ),
     )
     app.poll()
-    assert session.video_displayed == captured and app.frame is frame
+    assert session.video_displayed == 1 and app.frame is frame
     assert session.display_ack.is_set()
     assert resize.call_count == 1
     assert app.actual_resolution.get() == "100×100"
@@ -4664,7 +4663,7 @@ def test_video_poll_keeps_exact_frame_while_paused_and_restores_controls_at_eof(
         (captured + 1, (100, 100), None, 1.0, (0, 0, 100, 100), "YOLO", frame, (9.0, 2))
     )
     app.poll()
-    assert resize.call_count == 2 and session.video_displayed == captured + 1
+    assert resize.call_count == 2 and session.video_displayed == 2
     assert "9.00초" in app.capture_info.get() and "2/2프레임" in app.status.get()
     session.metrics.settings["video_complete"] = True
     session.stop.set()

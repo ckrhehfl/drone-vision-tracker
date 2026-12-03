@@ -928,7 +928,9 @@ class CameraSession:
                         self.metrics.retain_collection_frame(frame_id, captured, frame.shape)
                     item = (captured, cv2.flip(frame, 0) if flip_vertical else frame)
                     self.metrics.discard("preview_replaced", int(put_latest(self.previews, item)))
-                    self.metrics.discard("tracking_replaced", int(put_latest(self.frames, item)))
+                    self.metrics.discard(
+                        "tracking_replaced", int(put_latest(self.frames, (*item, frame_id)))
+                    )
                     if self.metrics.recording is not None:
                         self.metrics.recording.capture(frame_id, captured, item[1])
         except Exception as exc:
@@ -1006,10 +1008,12 @@ class CameraSession:
                 self.video_timestamp, previous = timestamp, timestamp
                 decoded += 1
                 self.video_progress = (timestamp, decoded)
-                self.metrics.capture(dispatched, frame.shape, video_time_s=timestamp)
-                self.frames.put_nowait((dispatched, cv2.flip(frame, 0) if flip_vertical else frame))
+                frame_id = self.metrics.capture(dispatched, frame.shape, video_time_s=timestamp)
+                self.frames.put_nowait(
+                    (dispatched, cv2.flip(frame, 0) if flip_vertical else frame, frame_id)
+                )
                 # GUI acknowledges this exact frame only after its result has been displayed.
-                while self.video_displayed < dispatched and not self.stop.is_set():
+                while self.video_displayed < frame_id and not self.stop.is_set():
                     self.display_ack.wait(0.02)
                     self.display_ack.clear()
         except Exception as exc:
@@ -1115,7 +1119,7 @@ class CameraSession:
             last_seen = 0.0 if video_input else time.monotonic()
             while not self.stop.is_set():
                 try:
-                    captured, frame = self.frames.get(timeout=0.1)
+                    captured, frame, frame_id = self.frames.get(timeout=0.1)
                 except queue.Empty:
                     if self.pan_tilt is not None and not video_input:
                         self.pan_tilt.snapshot()
@@ -1584,7 +1588,13 @@ class CameraSession:
                             received_at=captured,
                         )
                 self.metrics.processed(
-                    captured, started, finished, source_detection, method, yolo=diagnostics
+                    frame_id,
+                    captured,
+                    started,
+                    finished,
+                    source_detection,
+                    method,
+                    yolo=diagnostics,
                 )
                 result_item = (captured, shape, detection, finished - started, region, method)
                 self.metrics.discard(
@@ -3183,7 +3193,7 @@ class CameraGUI:
                             f"{info}{processing}",
                         )
                         if observation is not None:
-                            session.video_displayed = captured
+                            session.video_displayed = count
                             session.display_ack.set()
                     else:
                         self.status.set(f"{info}{processing} · 영상 {age * 1000:.0f}ms")

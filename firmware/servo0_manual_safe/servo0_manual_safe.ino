@@ -24,6 +24,18 @@ const byte PCA_ADDRESS = 0x40;
 const byte PAN_CHANNEL = 0;
 const int PAN_LEFT_TICKS = 330;     // 0도 명령. 341틱에서 걸림 소리가 났다.
 const int PAN_RIGHT_TICKS = 80;     // 180도 명령. 사용자가 지정한 오른쪽 임시 끝점.
+#if defined(SERVO0_HARDWARE_ENABLED) && SERVO0_HARDWARE_ENABLED == 1 && \
+    defined(SERVO0_PAN_MIN_TICKS) && defined(SERVO0_PAN_MAX_TICKS)
+const long profileMin = SERVO0_PAN_MIN_TICKS, profileMax = SERVO0_PAN_MAX_TICKS;
+#else
+const long profileMin = 0, profileMax = 0;
+#endif
+
+bool profileValid() {
+  return profileMin >= PAN_RIGHT_TICKS && profileMax <= PAN_LEFT_TICKS && profileMin < profileMax;
+}
+bool insideProfile(int ticks) { return ticks >= profileMin && ticks <= profileMax; }
+
 const int JOG_TICKS = 10;
 const unsigned long WATCHDOG_MS = 500;
 const unsigned long STEP_MS = 50;
@@ -101,8 +113,8 @@ int angleToTicks(int degrees) {
 
 bool moveTo(int ticks, bool requireMotionLease) {
   // 숫자 입력과 미세 이동 모두 사용자가 지정한 절대 PWM 끝점으로 제한한다.
-  if (ticks < PAN_RIGHT_TICKS || ticks > PAN_LEFT_TICKS) {
-    Serial.println(F("Target outside PAN_RIGHT_TICKS..PAN_LEFT_TICKS."));
+  if (!insideProfile(ticks)) {
+    Serial.println(F("Target outside installation limits."));
     return false;
   }
   if (!configured(true) || !currentOutputMatches()) {
@@ -138,6 +150,7 @@ void reply(const char *kind, uint32_t sequence, const char *state) {
 void setup() {
   Serial.begin(115200);
   Serial.println(F("BOOT,SERVO0_SAFE"));
+  if (!profileValid()) return;
   Wire.begin();
   Wire.setWireTimeout(25000, true);
 
@@ -235,6 +248,10 @@ void handleCommand(char *line) {
       strcpy(session, parts[1]);
       lastSequence = 0;
     }
+    if (ready) {
+      Serial.print(F("LIMITS,")); Serial.print(session); Serial.print(',');
+      Serial.print(profileMin); Serial.print(','); Serial.println(profileMax);
+    }
     Serial.print(F("READY,SERVO0_SAFE,")); Serial.print(session); Serial.print(',');
     Serial.print(ready ? F("OK,") : F("FAULT,")); Serial.println(targetTicks);
     return;
@@ -266,7 +283,7 @@ void handleCommand(char *line) {
   if (!ready) { stopMotion(); reply("ERR", sequence, "I2C"); return; }
   if (count == 4 && strcmp(parts[0], "INIT") == 0 && !armed && targetTicks < 0) {
     uint32_t angle;
-    if (!parseUnsigned(parts[3], angle) || angle > 180) { reply("ERR", sequence, "LIMIT"); return; }
+    if (!parseUnsigned(parts[3], angle) || angle > 180 || !insideProfile(angleToTicks(angle))) { reply("ERR", sequence, "LIMIT"); return; }
     if (!enableAtomicWrites() || !moveTo(angleToTicks(angle), false)) {
       fail(); reply("ERR", sequence, "I2C"); return;
     }
@@ -275,6 +292,7 @@ void handleCommand(char *line) {
     return;
   }
   if (count == 3 && strcmp(parts[0], "ARM") == 0 && targetTicks >= 0) {
+    if (armed) { stopMotion(); reply("ERR", sequence, "ALREADY_ARMED"); return; }
     if (!enableAtomicWrites() || !currentOutputMatches()) {
       fail(); reply("ERR", sequence, "I2C"); return;
     }
@@ -300,14 +318,14 @@ void handleCommand(char *line) {
   if (count == 4 && strcmp(parts[0], "STEP") == 0 &&
       (strcmp(parts[3], "+") == 0 || strcmp(parts[3], "-") == 0)) {
     destinationTicks = constrain(targetTicks + (parts[3][0] == '+' ? JOG_TICKS : -JOG_TICKS),
-                                 PAN_RIGHT_TICKS, PAN_LEFT_TICKS);
+                                 (int)profileMin, (int)profileMax);
     lastCommand = millis();
     reply("ACK", sequence, "STEP");
     return;
   }
   if (count == 4 && strcmp(parts[0], "SET") == 0) {
     uint32_t angle;
-    if (!parseUnsigned(parts[3], angle) || angle > 180) {
+    if (!parseUnsigned(parts[3], angle) || angle > 180 || !insideProfile(angleToTicks(angle))) {
       stopMotion(); reply("ERR", sequence, "LIMIT"); return;
     }
     destinationTicks = angleToTicks(angle);

@@ -19,6 +19,7 @@ class Clock:
 class FakeServo:
     def __init__(self, ticks=205):
         self.ticks = ticks
+        self.limits = "80,330"
         self.commands = []
         self.incoming = bytearray(b"BOOT,SERVO0_SAFE\n")
         self.delayed = None
@@ -33,7 +34,7 @@ class FakeServo:
             return len(data)
         if command == "HELLO":
             self.armed = False
-            reply = f"READY,SERVO0_SAFE,{token},OK,{self.ticks}\n"
+            reply = f"LIMITS,{token},{self.limits}\nREADY,SERVO0_SAFE,{token},OK,{self.ticks}\n"
         else:
             sequence, *values = args
             if command == "INIT":
@@ -357,7 +358,8 @@ def test_held_key_needs_a_real_release_after_arm(monkeypatch, dual, seen_by):
 
 @pytest.mark.parametrize("command", ["SET", "HOME"])
 @pytest.mark.parametrize("stop_write_fails", [False, True])
-def test_lost_motion_ack_attempts_stop_before_closing(command, stop_write_fails):
+@pytest.mark.parametrize("failure", ["timeout", "malformed", "unknown"])
+def test_lost_motion_ack_attempts_stop_before_closing(command, stop_write_fails, failure):
     if command == "SET":
         clock, device, link, control = connected()
     else:
@@ -381,9 +383,14 @@ def test_lost_motion_ack_attempts_stop_before_closing(command, stop_write_fails)
         return original(data)
 
     device.write = write
-    clock.advance(0.31)
+    if failure == "timeout":
+        clock.advance(0.31)
+    else:
+        prefix = b"ACK,invalid," if failure == "malformed" else b"INVALID,"
+        device.incoming.extend(device.delayed.replace(b"ACK,", prefix))
     control.poll()
     control.poll()
+    assert ("시간 초과" if failure == "timeout" else "응답") in link.error
     assert calls == [(f"STOP,{link.session}", False)]
     assert device.closed and link.device is None and not link.ready and not link.armed
 
@@ -391,8 +398,6 @@ def test_lost_motion_ack_attempts_stop_before_closing(command, stop_write_fails)
 @pytest.mark.parametrize("panel", ["single", "dual"])
 @pytest.mark.parametrize("interruption", ["stop", "focus", "reconnect"])
 def test_init_dialog_result_belongs_to_its_live_request(monkeypatch, panel, interruption):
-    from tkinter import simpledialog
-
     from tools.servo0_manual_gui import Servo0Window
     from tools.servo01_manual_gui import Servo01Window
 
@@ -417,11 +422,13 @@ def test_init_dialog_result_belongs_to_its_live_request(monkeypatch, panel, inte
             window.stop()
         return value
 
-    monkeypatch.setattr(simpledialog, "askinteger", cancelled)
+    monkeypatch.setattr("tools.servo0_manual_gui.ask_initial_integer", cancelled)
     initialize()
     window.poll()
     assert not any(cmd[0] in {"CHANNEL", "INIT"} for d in devices for cmd in d.commands)
-    monkeypatch.setattr(simpledialog, "askinteger", lambda *args, **kwargs: value)
+    monkeypatch.setattr(
+        "tools.servo0_manual_gui.ask_initial_integer", lambda *args, **kwargs: value
+    )
     initialize()
     window.poll()
     window.poll()
@@ -909,8 +916,6 @@ def test_pending_initial_output_is_cancelled_by_stop_or_focus_loss(channel, stop
 
 
 def test_tilt_initialization_does_not_prefill_an_unverified_position(monkeypatch):
-    from tkinter import simpledialog
-
     from tools.servo01_manual_gui import Servo01Window
 
     _clock, _device, link, control = dual_connected()
@@ -921,7 +926,9 @@ def test_tilt_initialization_does_not_prefill_an_unverified_position(monkeypatch
     window.pending_init = None
     window.range_confirmed = GuiValue(True)
     calls = []
-    monkeypatch.setattr(simpledialog, "askinteger", lambda *args, **kwargs: calls.append(kwargs))
+    monkeypatch.setattr(
+        "tools.servo0_manual_gui.ask_initial_integer", lambda *args, **kwargs: calls.append(kwargs)
+    )
     window.begin_initialize(1)
     assert len(calls) == 1 and "initialvalue" not in calls[0]
     assert window.pending_init is None
@@ -929,8 +936,6 @@ def test_tilt_initialization_does_not_prefill_an_unverified_position(monkeypatch
 
 @pytest.mark.parametrize(("channel", "value"), [(0, 90), (1, 205)])
 def test_embedded_initialization_keeps_panel_focus_after_dialog(monkeypatch, channel, value):
-    from tkinter import simpledialog
-
     from tools.servo01_manual_gui import Servo01Window
 
     _clock, device, link, control = dual_connected()
@@ -945,7 +950,9 @@ def test_embedded_initialization_keeps_panel_focus_after_dialog(monkeypatch, cha
     focus = {"widget": window.window}
     window.pad.focus_set = lambda: focus.update(widget=window.pad)
     window.window.focus_get = lambda: focus["widget"]
-    monkeypatch.setattr(simpledialog, "askinteger", lambda *_args, **_kwargs: value)
+    monkeypatch.setattr(
+        "tools.servo0_manual_gui.ask_initial_integer", lambda *_args, **_kwargs: value
+    )
 
     window.begin_initialize(channel)
     assert focus["widget"] is window.pad
@@ -1181,13 +1188,12 @@ def test_numeric_target_during_auto_setup_cancels_it_even_with_delayed_ack(pendi
 
 
 def test_manual_initialization_and_arm_are_blocked_during_auto_home(monkeypatch):
-    from tkinter import simpledialog
-
     clock, device, link, _control, window = auto_home_window()
     device.delay_command = "INIT"
     pump_home(clock, window, lambda: link.pending == "INIT")
     monkeypatch.setattr(
-        simpledialog, "askinteger", lambda *_args, **_kwargs: pytest.fail("unexpected dialog")
+        "tools.servo0_manual_gui.ask_initial_integer",
+        lambda *_args, **_kwargs: pytest.fail("unexpected dialog"),
     )
     window.initialize_tilt()
     window.arm()
@@ -1195,7 +1201,8 @@ def test_manual_initialization_and_arm_are_blocked_during_auto_home(monkeypatch)
     assert not any(cmd[0] == "ARM" for cmd in device.commands)
 
 
-def test_direction_key_during_delayed_auto_arm_cannot_start_movement():
+def test_direction_key_during_delayed_auto_arm_cannot_start_movement(monkeypatch):
+    monkeypatch.setattr("tools.servo0_manual_gui.held_direction_keys", lambda keys: ())
     clock, device, link, control, window = auto_home_window()
     device.delay_command = "ARM"
     pump_home(clock, window, lambda: link.pending == "ARM")
@@ -1208,7 +1215,8 @@ def test_direction_key_during_delayed_auto_arm_cannot_start_movement():
     assert not control.keys
 
 
-def test_direction_key_interrupts_home_and_returns_to_manual_control():
+def test_direction_key_interrupts_home_and_returns_to_manual_control(monkeypatch):
+    monkeypatch.setattr("tools.servo0_manual_gui.held_direction_keys", lambda keys: ())
     clock, device, link, control, window = auto_home_window()
     device.delay_command = "HOME"
     pump_home(clock, window, lambda: link.pending == "HOME")
@@ -1307,3 +1315,153 @@ def test_preference_save_failure_stops_motion_and_preserves_previous_setting(mon
     window.toggle_auto_home()
     assert device.commands[-1][0] == "STOP" and window.auto_home.get()
     assert window.home_flow is None and "저장 실패" in window.notice.get()
+
+
+@pytest.mark.parametrize("limits", [None, "79,208", "208,200", "200,208,220"])
+def test_single_panel_requires_verified_installation_limits(limits):
+    clock, device = Clock(), FakeServo(-1)
+    link = Servo0Link(device, clock)
+    link.pending = "HELLO"
+    if limits is not None:
+        link.handle_line(f"LIMITS,{link.session},{limits}")
+    if link.device is not None:
+        link.handle_line(f"READY,SERVO0_SAFE,{link.session},OK,-1")
+    assert link.error and device.closed and not link.ready
+    assert device.commands == []
+
+
+@pytest.fixture
+def motor_tk(monkeypatch):
+    import tkinter as tk
+
+    try:
+        root = tk.Tk()
+    except tk.TclError as exc:
+        pytest.skip(f"Tk display unavailable: {exc}")
+    monkeypatch.setattr("serial.tools.list_ports.comports", lambda: [])
+    try:
+        yield root
+    finally:
+        root.destroy()
+
+
+@pytest.mark.parametrize("dual", [False, True])
+def test_init_dialog_focus_out_cancels_old_value_but_fresh_dialog_works(motor_tk, dual):
+    import tkinter as tk
+    from tkinter import simpledialog
+
+    from tools.servo0_manual_gui import Servo0Window
+    from tools.servo01_manual_gui import Servo01Window
+
+    root = motor_tk
+    panel = (Servo01Window if dual else Servo0Window)(root)
+    _, device, panel.link, panel.control = dual_connected() if dual else connected(-1)
+    if dual:
+        panel.range_confirmed.set(True)
+    other = tk.Toplevel(root)
+    field = tk.Entry(other)
+    field.pack()
+    root.update()
+    outcome = []
+
+    def fill(leave):
+        dialog = next(
+            w for w in panel.window.winfo_children() if isinstance(w, simpledialog.Dialog)
+        )
+        dialog.entry.focus_force()
+        root.update()
+        if leave:
+            field.focus_force()
+            root.update()
+            outcome.append(panel.init_request is None)
+            dialog.entry.focus_force()
+            root.update()
+        dialog.entry.insert(0, "205" if dual else "90")
+        dialog.ok()
+
+    try:
+        for leave in (True, False):
+            panel.window.focus_force()
+            root.update()
+
+            def dismiss():
+                for widget in panel.window.winfo_children():
+                    if isinstance(widget, simpledialog.Dialog):
+                        widget.cancel()
+
+            watchdog = root.after(5000, dismiss)
+            root.after(60, fill, leave)
+            try:
+                (panel.initialize_tilt if dual else panel.initialize)()
+            finally:
+                root.after_cancel(watchdog)
+            panel.poll()
+            panel.poll()
+            assert sum(c[0] == "INIT" for c in device.commands) == int(not leave)
+            assert sum(c[0] == "CHANNEL" for c in device.commands) == int(dual and not leave)
+        assert outcome == [True]
+    finally:
+        panel.close()
+
+
+def test_focus_on_pad_and_late_home_arm_require_real_key_release(motor_tk, monkeypatch):
+    import tkinter as tk
+
+    from tools.servo01_manual_gui import Servo01Window
+
+    root = motor_tk
+    panel = Servo01Window(root)
+    clock, device, panel.link, panel.control = dual_connected("SERVO01_HOME")
+    down = set()
+    monkeypatch.setattr("tools.servo0_manual_gui.held_direction_keys", lambda keys: down.copy())
+    panel.range_confirmed.set(True)
+    panel.auto_home.set(True)
+    entry = tk.Entry(panel.window)
+    entry.pack()
+    root.update()
+    entry.focus_force()
+    root.update()
+    panel.arm()
+    down.add("d")
+    pump_home(clock, panel, lambda: panel.link.armed and panel.home_flow is None)
+    assert "d" in panel.control.blocked_keys
+    down.add("w")
+    panel.pad.focus_force()
+    root.update()
+    assert "w" in panel.control.blocked_keys
+    for key in ("d", "w"):
+        panel.pad.event_generate(f"<KeyPress-{key}>")
+    root.update()
+    panel.control.poll()
+    assert not panel.control.keys
+    assert all(c[-1] == "00" for c in device.commands if c[0] == "PAIR")
+    down.remove("d")
+    panel.pad.event_generate("<KeyRelease-d>")
+    root.update()
+    panel.pad.event_generate("<KeyPress-d>")
+    root.update()
+    clock.advance(0.14)
+    panel.control.poll()
+    assert device.commands[-1] == ("PAIR", 1, "-0")
+    panel.close()
+
+
+def test_single_panel_rejects_numeric_goal_before_it_enters_poll():
+    clock, device = Clock(), FakeServo(-1)
+    device.limits = "200,208"
+    link = Servo0Link(device, clock)
+    control = ManualControl(link, clock)
+    control.poll()
+    clock.advance(2)
+    control.poll()
+    control.poll()
+    assert link.ready and link.bounds == ((200, 208),)
+    with pytest.raises(ValueError, match="범위"):
+        link.initialize(0)
+    link.initialize(90)
+    control.poll()
+    arm(control)
+    with pytest.raises(ValueError, match="범위"):
+        control.move_to(180)
+    control.poll()
+    assert control.goal is None and not any(c[0] == "SET" for c in device.commands)

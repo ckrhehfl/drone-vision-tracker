@@ -141,6 +141,7 @@ class TicksLink:
         )
         self.ticks = None
         self._fixed_pan = None
+        self.board_bounds = False
 
     @property
     def profile_name(self):
@@ -204,7 +205,9 @@ class TicksLink:
         limits = ["LIMITS", self.profile_name, str(MIN_TICKS), str(MAX_TICKS)]
         if self.version == "2":
             limits.append(str(MAX_AUTO_TICKS_PER_SECOND))
-        if self._line(deadline) != limits:
+        advertised = self._line(deadline)
+        self.board_bounds = advertised == [*limits, "BOUNDS"]
+        if not self.board_bounds and advertised != limits:
             raise RuntimeError("모터 범위 계약 불일치")
         if reply[3] == "LOCKED":
             self.sequence += 1
@@ -245,8 +248,13 @@ class TicksLink:
                 f"모터 구동 잠금: {detail}. 외부전원 OFF 유지·별도 복구가 필요합니다."
             )
         self.ticks = self._ticks(reply[5:])
-        if self.profile.tilt_only:
+        if self.profile.tilt_only or self.profile.manual_tilt:
             self._fixed_pan = self.ticks[0]
+        if not self.board_bounds and (
+            self._fixed_pan is not None
+            or (self.profile.tilt_min, self.profile.tilt_max) != (MIN_TICKS, MAX_TICKS)
+        ):
+            raise RuntimeError("선택한 축별 운용 범위를 적용할 수 있는 통합 펌웨어가 필요합니다.")
         self.connected = True
 
     def request(self, command, *values, dispatch=None):
@@ -264,6 +272,9 @@ class TicksLink:
                 int(Decimal(str(rate)) * 1000)
                 for rate in (self.profile.pan_rate, self.profile.tilt_rate)
             )
+        if command == "ARM" and self.board_bounds:
+            pan = (MIN_TICKS, MAX_TICKS) if self._fixed_pan is None else (self._fixed_pan,) * 2
+            values = (*values, *pan, self.profile.tilt_min, self.profile.tilt_max)
         if command in {"SET_TICKS", "HOLD"} and not self.armed:
             raise RuntimeError("운영자의 구동 허가가 필요합니다.")
         if command == "SET_TICKS":

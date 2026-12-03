@@ -53,8 +53,8 @@ class TrackingRecording:
         height, width = frame.shape[:2]
         self._log(self.captures, [frame_id, captured, width, height, exact])
 
-    def observed(self, captured, values):
-        self._log(self.observations, [captured, values])
+    def observed(self, frame_id, values):
+        self._log(self.observations, [frame_id, values])
 
     def _log(self, file, row):
         if not self.journal_error:
@@ -142,7 +142,7 @@ class TrackingRecording:
         observed = next(observations, None)
         for line in self.captures:
             frame_id, captured, width, height, slot = json.loads(line)
-            if observed and observed[0] < captured:
+            if observed and observed[0] < frame_id:
                 raise ValueError("측정 기록에 대응하는 수신 프레임이 없습니다.")
             row = {
                 "frame_id": frame_id,
@@ -158,7 +158,7 @@ class TrackingRecording:
             }
             if row["video_frame"] is not None:
                 row["video_time_s"] = slot / self.fps
-            matched = observed and observed[0] == captured
+            matched = observed and observed[0] == frame_id
             if matched:
                 row.update(observed[1])
             elif self.journal_error and observed is None:

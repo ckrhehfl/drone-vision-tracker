@@ -9,11 +9,12 @@ PAN0_TEST1 도구는 별도 터미널에서 실행한다. 실시간 카메라 GU
 
 Python 환경과 Arduino CLI 1.5.1, `arduino:avr@1.8.8`, 호스트 C++ 컴파일러가 필요하다.
 macOS에서는 설치된 Arduino IDE의 CLI도 찾는다. Windows CI는 기존 MinGW C++를 사용한다.
-추가 라이브러리는 AVR core에 포함된 Wire뿐이다. Python Serial 의존성은 `pyserial==3.5`다.
+PAN0 스케치 단독 컴파일에는 AVR core의 Wire를 사용한다. 전체 CI는 수동 서보 스케치용 `PCA9685_RT@0.7.4`도 사용한다. Python Serial 의존성은 `pyserial==3.5`다.
 
 ```bash
 python -m pip install -r requirements-dev.txt
 arduino-cli core install arduino:avr@1.8.8
+arduino-cli lib install PCA9685_RT@0.7.4
 python -m tools.ci
 python -m tools.pan0_follow
 ```

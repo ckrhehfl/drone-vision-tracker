@@ -46,11 +46,12 @@ class SessionMetrics:
         with self.lock:
             self._event("capture", captured)
             # shortcut: retain 6000 frames in memory; stream metadata for longer evaluations.
-            if len(self.frames) < MAX_RECORDS:
-                self.frames[captured] = self._frame_row(self.counts["capture"], captured, shape)
+            frame_id = self.counts["capture"]
+            if frame_id <= MAX_RECORDS:
+                self.frames[frame_id] = self._frame_row(frame_id, captured, shape)
                 if video_time_s is not None:
-                    self.frames[captured]["video_time_s"] = video_time_s
-            return self.counts["capture"]
+                    self.frames[frame_id]["video_time_s"] = video_time_s
+            return frame_id
 
     def _frame_row(self, frame_id, captured, shape):
         return {
@@ -67,7 +68,7 @@ class SessionMetrics:
     def retain_collection_frame(self, frame_id, captured, shape):
         if frame_id > MAX_RECORDS:
             with self.lock:
-                self.collection_frames[captured] = self._frame_row(frame_id, captured, shape)
+                self.collection_frames[frame_id] = self._frame_row(frame_id, captured, shape)
 
     def discard(self, reason, count=1):
         with self.lock:
@@ -85,7 +86,7 @@ class SessionMetrics:
     def delay_hold(self):
         self.discard("delay_hold_transitions")
 
-    def processed(self, captured, started, finished, detection, method, *, yolo=None):
+    def processed(self, frame_id, captured, started, finished, detection, method, *, yolo=None):
         recording = self.recording
         with self.lock:
             self._event("process", finished)
@@ -96,7 +97,7 @@ class SessionMetrics:
                 self.timings.popleft()
             if yolo is not None:
                 self.counts[f"yolo_{yolo['stage']}_frames"] += 1
-            row = self.frames.get(captured) or self.collection_frames.get(captured)
+            row = self.frames.get(frame_id) or self.collection_frames.get(frame_id)
             if row is not None or recording is not None:
                 observation = dict(
                     processed=True,
@@ -111,7 +112,7 @@ class SessionMetrics:
             if self.initial_performance is None and finished - self.started >= WINDOW_S:
                 self.initial_performance = self._snapshot(finished)
         if recording is not None:
-            recording.observed(captured, observation)
+            recording.observed(frame_id, observation)
 
     def displayed(self, captured, finished):
         with self.lock:
@@ -322,14 +323,16 @@ def validate_record(record, *, for_photo_collection=False):
         if (
             not _number(timestamp)
             or timestamp < 0
-            or timestamp <= previous_time
+            or timestamp < previous_time
             or type(width) is not int
             or type(height) is not int
             or min(width, height) < 1
             or not _number(width)
             or not _number(height)
         ):
-            raise ValueError("프레임 시간은 증가해야 하며 원본 영상 크기가 유효해야 합니다.")
+            raise ValueError(
+                "프레임 시간은 이전보다 작을 수 없으며 원본 영상 크기가 유효해야 합니다."
+            )
         previous_time = timestamp
         if video_input:
             video_time = row.get("video_time_s")

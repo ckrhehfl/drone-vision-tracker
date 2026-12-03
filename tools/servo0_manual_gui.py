@@ -59,16 +59,51 @@ def angle_to_ticks(angle):
     return LEFT_TICKS - (angle * (LEFT_TICKS - RIGHT_TICKS) + 90) // 180
 
 
+def ask_initial_integer(title, prompt, *, parent, minvalue, maxvalue, focus_out):
+    from tkinter import simpledialog, ttk
+
+    class InitialValueDialog(simpledialog.Dialog):
+        def body(self, master):
+            self.bind("<FocusOut>", focus_out, add="+")
+            ttk.Label(master, text=prompt, wraplength=360).pack()
+            self.entry = ttk.Entry(master)
+            self.entry.pack(fill="x")
+            self.feedback = ttk.Label(master)
+            self.feedback.pack()
+            return self.entry
+
+        def validate(self):
+            try:
+                value = int(self.entry.get())
+                if minvalue <= value <= maxvalue:
+                    self.result = value
+                    return True
+            except ValueError:
+                pass
+            self.feedback.configure(text=f"{minvalue}~{maxvalue} 사이의 정수를 입력하세요.")
+            return False
+
+    return InitialValueDialog(parent, title).result
+
+
 class Servo0Link:
     """One session and one pending serial command, with no queued movement."""
 
     sketch = "SERVO0_SAFE"
 
+    channel_count = 1
+
     def valid_current_ticks(self, ticks):
-        return RIGHT_TICKS <= ticks <= LEFT_TICKS
+        return self.in_range(0, ticks)
+
+    def in_range(self, channel, ticks):
+        return (
+            self.bounds is not None and self.bounds[channel][0] <= ticks <= self.bounds[channel][1]
+        )
 
     def __init__(self, device, clock=time.monotonic):
         self.device = device
+        self.bounds = None
         self.clock = clock
         self.started = clock()
         self.deadline = self.started + 5
@@ -94,9 +129,18 @@ class Servo0Link:
             finally:
                 self.device = None
 
-    def fail(self, message):
+    def fail(self, message, *, stop=True):
         self.error = message
-        self.close()
+        if stop and self.ready and self.device is not None:
+            # The board may have accepted the command even when its ACK was damaged.
+            try:
+                self.device.write(f"STOP,{self.session}\n".encode("ascii"))
+            except (OSError, ValueError):
+                pass
+        try:
+            self.close()
+        except OSError:
+            pass  # Keep the original fault; close() already discarded the device.
 
     def send(self, command, state, expected_ticks, value=None):
         if self.device is None or not self.ready or self.pending:
@@ -123,7 +167,7 @@ class Servo0Link:
             if self.device.write(data) != len(data):
                 raise OSError("시리얼 전송이 완료되지 않았습니다.")
         except (OSError, ValueError) as exc:
-            self.fail(str(exc))
+            self.fail(str(exc), stop=not message.startswith("STOP,"))
             return False
         self.last_sent = self.clock()
         return True
@@ -136,7 +180,10 @@ class Servo0Link:
     def initialize(self, angle):
         if self.ticks is not None or self.armed:
             raise ValueError("초기 출력은 이전 PWM 명령이 없을 때만 설정합니다.")
-        return self.send("INIT", "INITIALIZED", angle_to_ticks(angle), angle)
+        ticks = angle_to_ticks(angle)
+        if not self.in_range(0, ticks):
+            raise ValueError("0번 초기 출력이 확인된 범위를 벗어났습니다.")
+        return self.send("INIT", "INITIALIZED", ticks, angle)
 
     def arm(self):
         if self.ticks is None:
@@ -157,7 +204,8 @@ class Servo0Link:
     def move_to(self, angle):
         if not self.armed:
             raise ValueError("먼저 구동 허가를 누르세요.")
-        angle_to_ticks(angle)
+        if not self.in_range(0, angle_to_ticks(angle)):
+            raise ValueError("0번 목표가 확인된 범위를 벗어났습니다.")
         return self.send("SET", "TARGET", "current", angle)
 
     def handle_line(self, line):
@@ -169,7 +217,27 @@ class Servo0Link:
                 self.fail("Uno가 재시작되었습니다. 다시 연결하고 구동을 허가하세요.")
             return
         fields = line.split(",")
+        if fields[0] == "LIMITS":
+            values = fields[2:]
+            if (
+                self.pending != "HELLO"
+                or self.bounds is not None
+                or fields[1:2] != [self.session]
+                or len(values) != 2 * self.channel_count
+                or not all(v.isascii() and v.isdecimal() and len(v) <= 3 for v in values)
+            ):
+                self.fail("수동 모터의 범위 응답이 올바르지 않습니다.")
+                return
+            bounds = tuple(zip(map(int, values[::2]), map(int, values[1::2]), strict=False))
+            if not all(RIGHT_TICKS <= lo < hi <= LEFT_TICKS for lo, hi in bounds):
+                self.fail("설치별 운용 범위를 확인할 수 없습니다.")
+                return
+            self.bounds = bounds
+            return
         if fields[0] == "READY":
+            if self.bounds is None:
+                self.fail("설치별 운용 범위를 보고하는 수동 펌웨어가 필요합니다.")
+                return
             if (
                 self.pending != "HELLO"
                 or len(fields) != 5
@@ -215,6 +283,8 @@ class Servo0Link:
             self.ticks = None if ticks == -1 else ticks
             self.armed = self.pending in {"ARM", "HOLD", "STEP", "SET"}
             self.pending = None
+        elif self.ready and self.pending:
+            self.fail("스케치의 명령 응답을 해석할 수 없습니다.")
 
     def poll(self):
         if self.device is None:
@@ -222,9 +292,6 @@ class Servo0Link:
         try:
             now = self.clock()
             if self.pending and now >= self.deadline:
-                if self.ready:
-                    # The board may already be moving even though its ACK never arrived.
-                    self.write(f"STOP,{self.session}")
                 self.fail("스케치 응답 시간 초과. 다시 연결하세요.")
                 return
             data = self.device.read(512)
@@ -306,7 +373,8 @@ class ManualControl:
             self.link.interrupt_motion()
 
     def move_to(self, angle):
-        angle_to_ticks(angle)
+        if not self.link.in_range(0, angle_to_ticks(angle)):
+            raise ValueError("0번 목표가 확인된 범위를 벗어났습니다.")
         if not self.link.armed or self.lock_requested:
             raise ValueError("먼저 구동 허가를 누르세요.")
         if self.keys or self.goal is not None:
@@ -465,6 +533,7 @@ class Servo0Window:
         self.pad.bind("<ButtonPress-1>", lambda _event: self.pad.focus_set())
         self.pad.bind("<KeyPress>", self.press)
         self.pad.bind("<KeyRelease>", self.release)
+        self.pad.bind("<FocusIn>", self.block_preheld_keys)
         self.pad.bind("<FocusOut>", self.release_all)
         if not embedded:
             self.window.bind("<FocusOut>", self.schedule_focus_check)
@@ -511,15 +580,18 @@ class Servo0Window:
         self.status.set("스케치 재시작 및 상태 확인 중")
 
     def ask_initial_value(self, title, prompt, minimum, maximum):
-        from tkinter import simpledialog
-
         link = self.link
         if getattr(self, "init_request", None) is not None:
             return None
         request = self.init_request = object()
         try:
-            value = simpledialog.askinteger(
-                title, prompt, minvalue=minimum, maxvalue=maximum, parent=self.window
+            value = ask_initial_integer(
+                title,
+                prompt,
+                minvalue=minimum,
+                maxvalue=maximum,
+                parent=self.window,
+                focus_out=self.schedule_focus_check,
             )
             if (
                 self.init_request is request
@@ -628,7 +700,7 @@ class Servo0Window:
         if job is not None:
             self.pad.after_cancel(job)
 
-    def block_preheld_keys(self):
+    def block_preheld_keys(self, _event=None):
         if self.control is None:
             return
         for key in held_direction_keys(self.direction_keys):
@@ -667,7 +739,8 @@ class Servo0Window:
         self.poll_id = self.window.after(25, self.poll)
 
     def format_status(self, state, ticks):
-        return f"{state} · 마지막 PWM 명령 {ticks}틱"
+        low, high = self.link.bounds[0]
+        return f"{state} · 마지막 PWM 명령 {ticks}틱 · 설치 범위 {low}~{high}틱"
 
     def close(self):
         if self.closed:

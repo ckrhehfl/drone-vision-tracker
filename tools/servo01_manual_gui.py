@@ -34,6 +34,7 @@ def save_auto_home(enabled, path=HOME_PREFERENCE):
 
 class Servo01Link(Servo0Link):
     sketch = "SERVO01_PAIR"
+    channel_count = 2
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -42,27 +43,21 @@ class Servo01Link(Servo0Link):
         self.pending_channel = None
         self.initialized = [False, False]
         self.channel_ticks = [None, None]
-        self.bounds = None
 
     def valid_current_ticks(self, ticks):
         channel = self.pending_channel if self.pending == "CHANNEL" else self.channel
         return self.in_range(channel, ticks)
 
-    def in_range(self, channel, ticks):
-        return (
-            self.bounds is not None and self.bounds[channel][0] <= ticks <= self.bounds[channel][1]
-        )
-
     def home_in_range(self):
         return self.in_range(0, PAN_CENTER_TICKS) and self.in_range(1, TILT_CENTER_TICKS)
 
     def initialize(self, angle):
-        if self.channel != 0 or not self.in_range(0, angle_to_ticks(angle)):
+        if self.channel != 0:
             raise ValueError("0번 초기 출력이 확인된 범위를 벗어났습니다.")
         return super().initialize(angle)
 
     def move_to(self, angle):
-        if self.channel != 0 or not self.in_range(0, angle_to_ticks(angle)):
+        if self.channel != 0:
             raise ValueError("0번 목표가 확인된 범위를 벗어났습니다.")
         return super().move_to(angle)
 
@@ -114,24 +109,7 @@ class Servo01Link(Servo0Link):
         previous_armed = self.armed
         fields = line.split(",")
         if fields[0] == "LIMITS":
-            if (
-                command != "HELLO"
-                or self.bounds is not None
-                or len(fields) != 6
-                or fields[1] != self.session
-                or not all(v.isascii() and v.isdecimal() and len(v) <= 3 for v in fields[2:])
-            ):
-                self.fail("수동 모터의 범위 응답이 올바르지 않습니다.")
-                return
-            low0, high0, low1, high1 = map(int, fields[2:])
-            if not (
-                RIGHT_TICKS <= low0 < high0 <= LEFT_TICKS
-                and TILT_MIN_TICKS <= low1 < high1 <= TILT_MAX_TICKS
-            ):
-                self.fail("두 축 운용 범위를 확인할 수 없습니다.")
-                return
-            self.bounds = ((low0, high0), (low1, high1))
-            return
+            return super().handle_line(line)
         if len(fields) >= 2 and fields[1] in {"SERVO01_PAIR", "SERVO01_HOME"}:
             if fields[0] == "BOOT":
                 if command != "startup":
@@ -441,6 +419,7 @@ class Servo01Window(Servo0Window):
                         else:
                             self.link.initialize_tilt(TILT_CENTER_TICKS)
                         return
+                self.block_preheld_keys()
                 if self.control.arm():
                     self.home_flow = "arming"
             elif self.home_flow == "arming":
@@ -556,6 +535,8 @@ class Servo01Window(Servo0Window):
         if key in {"a", "d", "left", "right", "w", "s", "up", "down"} and not event.state & 0x0C:
             if self.control is not None:
                 self.cancel_key_release(key)
+                if key in self.control.blocked_keys:
+                    return "break"
                 self.interrupt_auto_home()
                 channel = 0 if key in {"a", "d", "left", "right"} else 1
                 if self.control.link.ready and not self.control.link.initialized[channel]:

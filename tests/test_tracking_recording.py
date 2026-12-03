@@ -126,6 +126,7 @@ def test_same_exposure_maps_to_decoded_image_and_box_after_a_long_pause(tmp_path
         recorder.capture(metrics.capture(at, frame.shape), at, frame)
         if i != 2:
             metrics.processed(
+                i + 1,
                 at,
                 at,
                 at + 0.01,
@@ -167,7 +168,9 @@ def test_busy_encoder_retains_measurements_beyond_6000_without_borrowing_an_imag
         at = metrics.started + (i + 1) / 30
         recorder.capture(metrics.capture(at, frame.shape), at, frame)
         if i in (2, 6004):
-            metrics.processed(at, at, at + 0.02, (0, 0, 6, 6), "YOLO", yolo={"stage": "confirmed"})
+            metrics.processed(
+                i + 1, at, at, at + 0.02, (0, 0, 6, 6), "YOLO", yolo={"stage": "confirmed"}
+            )
     recorder.write_journal(())
     recorder.write_video(SimpleNamespace(is_alive=lambda: False))
     metrics.finish()
@@ -214,7 +217,7 @@ def test_faster_camera_keeps_real_playback_time_and_all_decisions(tmp_path):
         at = metrics.started + 0.1 + i / 60
         frame = np.full((48, 64, 3), 10 + 3 * i, dtype=np.uint8)
         recorder.capture(metrics.capture(at, frame.shape), at, frame)
-        metrics.processed(at, at, at + 0.005, None, "재검색")
+        metrics.processed(i + 1, at, at, at + 0.005, None, "재검색")
     recorder.write_journal(())
     recorder.write_video(SimpleNamespace(is_alive=lambda: False))
     metrics.finish()
@@ -249,7 +252,7 @@ def test_full_measurement_queue_saves_reviewable_prefix_and_marks_unknown_outcom
     for i in range(3):
         at = metrics.started + (i + 1) / 30
         recorder.capture(metrics.capture(at, frame.shape), at, frame)
-        metrics.processed(at, at, at + 0.01, (1, 1, 8, 8), "YOLO")
+        metrics.processed(i + 1, at, at, at + 0.01, (1, 1, 8, 8), "YOLO")
     recorder.write_journal(())
     recorder.write_video(SimpleNamespace(is_alive=lambda: False))
     metrics.finish()
@@ -283,7 +286,7 @@ def test_slow_recording_finalization_preserves_camera_end_metrics(tmp_path, monk
     frame = np.zeros((48, 64, 3), np.uint8)
     at = metrics.started + 0.5
     recorder.capture(metrics.capture(at, frame.shape), at, frame)
-    metrics.processed(at, at, at + 0.01, None, "재검색")
+    metrics.processed(1, at, at, at + 0.01, None, "재검색")
     recorder.worker_ends.extend([at, at + 0.02])
     recorder.write_journal(())
     recorder.write_video(SimpleNamespace(is_alive=lambda: False))
@@ -295,3 +298,43 @@ def test_slow_recording_finalization_preserves_camera_end_metrics(tmp_path, monk
     final = report["performance"]
     assert final["duration_s"] == pytest.approx(0.52)
     assert final["fps"]["process"] > 0 and final["processing_ms"]["p50"] == pytest.approx(10)
+
+
+def test_same_capture_time_keeps_video_and_box_on_their_own_frames(tmp_path):
+    metrics = SessionMetrics({"source_type": "camera"})
+    recorder = metrics.recording = TrackingRecording(tmp_path, metrics, 30)
+    at = metrics.started + 0.1
+    for shade in (30, 220):
+        frame = np.full((48, 64, 3), shade, dtype=np.uint8)
+        frame_id = metrics.capture(at, frame.shape)
+        recorder.capture(frame_id, at, frame)
+    box = (3, 4, 12, 13)
+    metrics.processed(frame_id, at, at, at + 0.01, box, "YOLO")
+    recorder.write_journal(())
+    recorder.write_video(SimpleNamespace(is_alive=lambda: False))
+    metrics.finish(at + 0.02)
+    recorder.finish(metrics)
+    report = json.loads((recorder.root / "measurement.json").read_text("utf-8"))
+    first, second = validate_record(report)
+    assert first["timestamp_s"] == second["timestamp_s"]
+    assert (first["frame_id"], first["video_frame"], first["processed"], first["box"]) == (
+        1,
+        0,
+        False,
+        None,
+    )
+    assert (second["frame_id"], second["video_frame"], second["processed"], second["box"]) == (
+        2,
+        None,
+        True,
+        list(box),
+    )
+    assert [r["box"] for r in metrics.report()["frames"]] == [None, list(box)]
+    assert review_frames(recorder.root)[0][3] is False
+    video = cv2.VideoCapture(str(recorder.root / recorder.video_name))
+    try:
+        ok, image = video.read()
+        assert ok and image.mean() == pytest.approx(30, abs=6)
+        assert not video.read()[0]
+    finally:
+        video.release()
