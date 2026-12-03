@@ -375,9 +375,11 @@ class MotorWorker:
     def alive(self):
         return self.thread.is_alive()
 
-    def _write_if_active(self, write):
-        with self.session.serial_write_lock, self._write_lock:
-            return not self.session.stop.is_set() and not self.stopping.is_set() and write()
+    def _write_if_active(self, write, *, session=None):
+        if session is None:
+            session = self.session
+        with session.serial_write_lock, self._write_lock:
+            return not session.stop.is_set() and not self.stopping.is_set() and write()
 
     def _follow_both_cycle(self, link):
         command = self.controller.snapshot()
@@ -556,8 +558,8 @@ class MotorWorker:
                         )
                     retained = link.request(
                         "ARM",
-                        dispatch=lambda write, source=source: (
-                            not source.stop.is_set() and not self.stopping.is_set() and write()
+                        dispatch=lambda write, source=source: self._write_if_active(
+                            write, session=source
                         ),
                     )
                     if retained is None:

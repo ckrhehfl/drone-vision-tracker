@@ -1021,6 +1021,73 @@ def test_camera_read_failure_and_manual_serial_handoff_share_stop_order(monkeypa
     assert [row[0] for row in port.writes] == ["HELLO", "ARM", "SET_TICKS", "DISARM"]
 
 
+@pytest.mark.parametrize("stop_source", ["camera", "motor"])
+@pytest.mark.parametrize("stop_first", [True, False], ids=["stop-first", "write-first"])
+def test_arm_write_and_stop_are_ordered(monkeypatch, stop_source, stop_first):
+    from tools.camera_gui import CameraSession
+
+    clock, port, session = Clock(), Port(), source()
+    worker = MotorWorker("fake", MotorProfile(), serial_factory=lambda _: port)
+    link = TicksLink(port, worker.profile, clock=clock, sleep=clock.sleep)
+    monkeypatch.setattr("tools.vision_motors.TicksLink", lambda *_: link)
+
+    def start_when_ready(_timeout):
+        if worker.state == "READY":
+            worker.arm(session)
+        return worker.stopping.is_set()
+
+    monkeypatch.setattr(worker.stopping, "wait", start_when_ready)
+    at_arm, lock_checked, stopped = threading.Event(), threading.Event(), threading.Event()
+    observed_lock, commands_at_stop = [], []
+
+    def cancel():
+        if not at_arm.wait(3):
+            return
+        lock = session.serial_write_lock if stop_source == "camera" else worker._write_lock
+        observed_lock.append(lock.locked())
+        lock_checked.set()
+        if stop_source == "camera":
+            CameraSession.request_stop(session)
+        else:
+            worker.stop()
+        commands_at_stop.extend(row[0] for row in port.writes)
+        stopped.set()
+
+    transmit, write, read = link._write, port.write, port.read
+
+    def before_dispatch(line, **kwargs):
+        if stop_first and line.startswith("ARM,"):
+            at_arm.set()
+            assert stopped.wait(3)
+        return transmit(line, **kwargs)
+
+    def during_write(data):
+        if not stop_first and data.startswith(b"ARM,"):
+            at_arm.set()
+            assert lock_checked.wait(3)
+        return write(data)
+
+    def during_ack(count):
+        if port.writes[-1][0] == "ARM":
+            assert stopped.wait(3)  # A serial ACK must not hold up the stop request.
+        return read(count)
+
+    monkeypatch.setattr(link, "_write", before_dispatch)
+    monkeypatch.setattr(port, "write", during_write)
+    monkeypatch.setattr(port, "read", during_ack)
+    closer = threading.Thread(target=cancel, daemon=True)
+    closer.start()
+    try:
+        worker._run()
+    finally:
+        closer.join(timeout=3)
+    assert stopped.is_set() and not closer.is_alive()
+    assert observed_lock == [not stop_first]
+    assert commands_at_stop == (["HELLO"] if stop_first else ["HELLO", "ARM"])
+    assert [row[0] for row in port.writes] == [*commands_at_stop, "DISARM"]
+    assert port.closed and worker.state == "CLOSED"
+
+
 @pytest.mark.parametrize("mode", ["connect_only", "arm_hold_stop", "stop_before_arm", "timeout"])
 def test_worker_connection_arm_stop_and_fault_are_separate(mode, monkeypatch):
     clock = Clock()
