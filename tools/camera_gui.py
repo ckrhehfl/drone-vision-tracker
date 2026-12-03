@@ -9,9 +9,10 @@ import sys
 import threading
 import time
 from contextlib import contextmanager
+from itertools import combinations
 from pathlib import Path
 
-from tools.coreml_detector import supports_coreml
+from tools.coreml_detector import coreml_ready, supports_coreml
 from tools.frame_collection import FrameCollector
 from tools.pan_tilt import DEFAULT_MAX_FRAME_AGE_S, PanTiltController
 from tools.pretrained_drone import (
@@ -28,6 +29,7 @@ from tools.tracking_metrics import (
 )
 
 MAX_AGE_S = 0.5  # Preview cutoff, not the project's 100 ms control performance target.
+YOLO_ACQUISITION_CONFIDENCE = 0.50
 PANEL_SCROLL_IDLE_S = 0.12
 SCROLL_PREVIEW_INTERVAL_S = 1 / 30
 MANUAL_MODEL = (
@@ -247,6 +249,7 @@ class YoloReacquisition:
         self.appearance = None
         self.appearance_required = False
         self.first_seen, self.last_seen, self.count = 0.0, 0.0, 0
+        self.peak_confidence = 0.0
 
     def lose(self):
         self.required = True
@@ -334,13 +337,114 @@ class YoloReacquisition:
         previous = self.candidate_for(observed)
         if previous is not None and overlap(previous, detection[:4]) >= 0.3:
             self.count += 1
+            self.peak_confidence = max(self.peak_confidence, detection[4])
         else:
             self.first_seen, self.count = observed, 1
+            self.peak_confidence = detection[4]
         self.candidate, self.last_seen = detection[:4], observed
         if self.count < 3:
             return None, f"재획득 확인 중 ({self.count}/3)"
+        if self.peak_confidence < YOLO_ACQUISITION_CONFIDENCE:
+            self.lose()
+            return None, "재검색"
         self.required, self.candidate, self.appearance_required = False, None, False
         return detection, "YOLO" if self.confirmed_box is None else "재획득"
+
+
+def drone_shape(frame, box):
+    """Describe edge directions across a normalized drone box with a single SIFT descriptor."""
+    import cv2
+
+    x1, y1, x2, y2 = map(round, box[:4])
+    if min(x2 - x1, y2 - y1) < 12:
+        return None
+    patch = cv2.resize(frame[y1:y2, x1:x2], (64, 64), interpolation=cv2.INTER_AREA)
+    gray = cv2.cvtColor(patch, cv2.COLOR_BGR2GRAY)
+    if gray.std() < 10:
+        return None
+    _, descriptor = cv2.SIFT_create().compute(gray, [cv2.KeyPoint(32, 32, 14, 0)])
+    return cv2.normalize(descriptor, None).ravel() if descriptor is not None else None
+
+
+class DesignatedDrone(YoloReacquisition):
+    """Use YOLO observations while keeping the identity chosen by the drag."""
+
+    def __init__(self, frame, box):
+        super().__init__()
+        x1, y1, x2, y2 = box
+        self.colors = color_signature(frame[y1:y2, x1:x2])
+        self.recent_colors = self.candidate_colors = self.colors
+        self.original_shape = drone_shape(frame, box)
+        self.recent_shape = self.candidate_shape = self.original_shape
+        self.original_appearance = yolo_appearance(frame, box)
+        self.original_box = box
+        self.ambiguous = False
+
+    def remember(self, detection, shape, appearance):
+        super().remember(detection, shape, appearance)
+        if box_inside_frame(detection, shape):
+            self.recent_colors = self.candidate_colors
+            self.recent_shape = self.candidate_shape
+
+    def recognizes(self, frame, box):
+        if not box_inside_frame(box, frame.shape):
+            return False
+        shape = drone_shape(frame, box)
+        for reference_box, appearance, colors, shape_reference in (
+            (self.complete_box, self.appearance, self.recent_colors, self.recent_shape),
+            (self.original_box, self.original_appearance, self.colors, self.original_shape),
+        ):
+            if (
+                reference_box is not None
+                and 0.25 * box_area(reference_box) <= box_area(box) <= 4 * box_area(reference_box)
+                and verify_appearance(frame, box, colors)
+                and (
+                    (appearance is not None and same_yolo_appearance(frame, box, appearance))
+                    or (
+                        shape is not None
+                        and shape_reference is not None
+                        and shape @ shape_reference >= 0.90
+                    )
+                )
+            ):
+                return True
+        return False
+
+    def select_from_views(self, regions_by_box, previous, candidate, frame):
+        detections = [box for box in regions_by_box if min(box[2] - box[0], box[3] - box[1]) >= 2]
+        anchor = candidate or previous
+        if not self.required or (self.confirmed_box is None and previous is not None):
+            colors = self.candidate_colors if candidate is not None else self.recent_colors
+            matches = [
+                box
+                for box in detections
+                if anchor and overlap(box, anchor) >= 0.3 and verify_appearance(frame, box, colors)
+            ]
+        else:
+            # A timeout must never turn a drag into unrestricted automatic acquisition.
+            matches = [box for box in detections if self.recognizes(frame, box)]
+            anchor = None
+        best = choose_target(matches, anchor)
+        # Two matching observations in one detector view are ambiguous, even at identical pixels.
+        views = [region for box in matches for region in regions_by_box[box]]
+        self.ambiguous = len(views) != len(set(views)) or any(
+            overlap(a, b) < 0.7 for a, b in combinations(matches, 2)
+        )
+        if best is None or self.ambiguous:
+            return None
+        x1, y1, x2, y2 = map(round, best[:4])
+        shape = drone_shape(frame, best)
+        last_shape = self.candidate_shape if candidate is not None else self.recent_shape
+        if (
+            anchor is not None
+            and last_shape is not None
+            and shape is not None
+            and shape @ last_shape < 0.80
+        ):
+            return None
+        self.candidate_colors = color_signature(frame[y1:y2, x1:x2])
+        self.candidate_shape = shape
+        return best
 
 
 def template_sizes(template_shape, frame_shape):
@@ -691,6 +795,8 @@ def observation_for_preview(result, captured, shape, now):
 class CameraSession:
     pan_tilt: PanTiltController | None = None
     manual_target_lost = True
+    manual_detector_path = None
+    requested_box = None  # A new drag creates a new tuple, even at the same coordinates.
 
     def __init__(
         self,
@@ -704,10 +810,16 @@ class CameraSession:
         video_path=None,
         flip_vertical=False,
         background_appearances=(),
+        coreml_fallback_device=None,
+        recording_parent=None,
+        manual_detector_path=None,
     ):
         if video_path is not None and not model_path:
             raise ValueError("영상 테스트에는 drone 클래스가 있는 로컬 YOLO 모델이 필요합니다.")
+        if video_path is not None and recording_parent is not None:
+            raise ValueError("영상·측정 함께 저장은 실시간 카메라에서 사용하세요.")
         self.camera, self.model_path = camera, model_path
+        self.manual_detector_path = manual_detector_path
         self.video_path = Path(video_path) if video_path is not None else None
         self.paused = threading.Event()
         self.video_displayed = 0.0
@@ -715,6 +827,7 @@ class CameraSession:
         self.video_timestamp = 0.0
         self.video_progress = (0.0, 0)
         self.threshold, self.device = threshold, device
+        self.coreml_fallback_device = coreml_fallback_device
         self.background_appearances = tuple(background_appearances)
         self.resolution = resolution
         live_yolo = model_path is not None and video_path is None
@@ -731,6 +844,8 @@ class CameraSession:
         )
         if video_path is None:
             self.metrics.settings["requested_fps"] = capture_fps
+        if manual_detector_path:
+            self.metrics.settings["manual_detector"] = Path(manual_detector_path).name
         self.manual_engine = "대기"
         self.manual_displayed_at = None
         self.pan_tilt = (
@@ -754,8 +869,34 @@ class CameraSession:
             threading.Thread(target=self.capture, daemon=True),
             threading.Thread(target=self.process, daemon=True),
         ]
+        if recording_parent is not None:
+            from tools.tracking_recording import TrackingRecording
+
+            self.metrics.recording = TrackingRecording(recording_parent, self.metrics, capture_fps)
+            self.threads.append(
+                threading.Thread(
+                    target=self.metrics.recording.write_journal,
+                    args=(tuple(self.threads),),
+                    name="tracking-measurements",
+                    daemon=True,
+                )
+            )
+            self.threads.append(
+                threading.Thread(target=self.record, name="tracking-recording", daemon=True)
+            )
         for thread in self.threads:
             thread.start()
+
+    def record(self):
+        recording = self.metrics.recording
+        try:
+            recording.write_video(self.threads[0])
+        except Exception as exc:
+            recording.error = str(exc)
+            recording.written = recording.exact = 0
+        for worker in self.threads[:-1]:
+            worker.join()
+        self.finish()
 
     def request_stop(self):
         with self.serial_write_lock:
@@ -788,11 +929,15 @@ class CameraSession:
                     item = (captured, cv2.flip(frame, 0) if flip_vertical else frame)
                     self.metrics.discard("preview_replaced", int(put_latest(self.previews, item)))
                     self.metrics.discard("tracking_replaced", int(put_latest(self.frames, item)))
+                    if self.metrics.recording is not None:
+                        self.metrics.recording.capture(frame_id, captured, item[1])
         except Exception as exc:
             self.metrics.fail(exc)
             self.errors.put(str(exc))
             self.request_stop()
         finally:
+            if self.metrics.recording is not None:
+                self.metrics.recording.worker_ends.append(time.monotonic())
             with self.collection_lock:
                 if self.collector is not None:
                     self.collector.close()
@@ -896,45 +1041,73 @@ class CameraSession:
         else:
             controller.hold(publish=lambda: setattr(self, "manual_target_lost", True))
 
+    def load_yolo_detector(self):
+        path = self.model_path or self.manual_detector_path
+        if self.device == "coreml":
+            from tools.coreml_detector import CoreMLDetector
+
+            inference_device = self.device
+            model = CoreMLDetector(path)
+        else:
+            import torch
+            from ultralytics import YOLO
+
+            from tools.train import select_device
+
+            inference_device = select_device(self.device, torch)
+            model = YOLO(path)
+        if model.task != "detect":
+            raise ValueError("드론 객체 검출용 모델을 선택하세요.")
+        drone_classes = [key for key, name in model.names.items() if name.lower() == "drone"]
+        if not drone_classes:
+            raise ValueError("모델에 drone 클래스가 없습니다. 드론 학습 best.pt를 선택하세요.")
+        return model, inference_device, drone_classes
+
+    def fall_back_from_coreml(self, error):
+        if self.device != "coreml" or self.coreml_fallback_device is None or self.stop.is_set():
+            raise error
+        self.device = self.coreml_fallback_device
+        with self.metrics.lock:
+            self.metrics.settings.update(device=self.device, coreml_fallback=str(error))
+        return self.load_yolo_detector()
+
     def process(self):
         video_input = self.metrics.settings.get("source_type") == "video_test"
         flip_vertical = self.metrics.settings.get("flip_vertical", False)
+        designated = self.manual_detector_path is not None
         try:
             model, drone_classes = None, []
             matches_background = None
-            if self.model_path:
-                if self.device == "coreml":
-                    from tools.coreml_detector import CoreMLDetector
-
-                    inference_device = self.device
-                    model = CoreMLDetector(self.model_path)
-                else:
-                    import torch
-                    from ultralytics import YOLO
-
-                    from tools.train import select_device
-
-                    inference_device = select_device(self.device, torch)
-                    model = YOLO(self.model_path)
-                if model.task != "detect":
-                    raise ValueError("드론 객체 검출용 모델을 선택하세요.")
-                drone_classes = [
-                    key for key, name in model.names.items() if name.lower() == "drone"
-                ]
-                if not drone_classes:
-                    raise ValueError(
-                        "모델에 drone 클래스가 없습니다. 드론 학습 best.pt를 선택하세요."
-                    )
+            if self.model_path or designated:
+                try:
+                    model, inference_device, drone_classes = self.load_yolo_detector()
+                except Exception as exc:
+                    model, inference_device, drone_classes = self.fall_back_from_coreml(exc)
                 matches_background = yolo_background_matcher(self.background_appearances)
+
+            def predict_boxes(crop):
+                return model.predict(
+                    crop,
+                    conf=self.threshold,
+                    classes=drone_classes,
+                    device=inference_device,
+                    imgsz=640,
+                    verbose=False,
+                )[0].boxes
+
+            detector_started = False
             template, recent_template, previous, geometry = None, None, None, None
             self.manual_engine = f"ViT {self.device.upper()} 준비 중" if model is None else "대기"
             tracker = create_manual_tracker(self.threshold, self.device) if model is None else None
             tracker_ready = False
-            self.manual_engine = (
-                f"특징점 CPU + ViT {self.device.upper()}"
-                if tracker is not None
-                else "특징점 CPU (ViT 모델 없음)"
-            )
+            if designated:
+                self.manual_engine = "지정한 드론 · YOLO"
+            elif model is None:
+                self.manual_engine = (
+                    f"특징점 CPU + ViT {self.device.upper()}"
+                    if tracker is not None
+                    else "특징점 CPU (ViT 모델 없음)"
+                )
             motion_frame, motion_time = None, 0.0
             signature, pending = None, None
             yolo = YoloReacquisition()
@@ -957,7 +1130,7 @@ class CameraSession:
                 )
                 if not video_input and started - captured > MAX_AGE_S:
                     yolo.lose()
-                    if model is None:
+                    if not self.model_path:
                         self.lose_manual_target()
                     if self.pan_tilt is not None:
                         self.pan_tilt.snapshot()
@@ -966,39 +1139,65 @@ class CameraSession:
                     continue
                 shape = frame.shape[:2]
                 if geometry != shape:
-                    if geometry is not None:
-                        yolo.lose()
-                    yolo.confirmed_box = yolo.complete_box = yolo.appearance = None
+                    yolo = YoloReacquisition()
                     template, previous, geometry, scan_index = None, None, shape, 0
                     recent_template = None
                     signature, pending = None, None
                     motion_frame = None
                     tracker_ready = False
-                    if model is None:
+                    if not self.model_path:
                         self.lose_manual_target()
                 try:
                     selection = self.selections.get_nowait()
-                    yolo.lose()
-                    yolo.confirmed_box = yolo.complete_box = yolo.appearance = None
+                    yolo = YoloReacquisition()
                     template, previous, scan_index = None, None, 0
                     recent_template = None
                     signature, pending = None, None
                     motion_frame = None
                     tracker_ready = False
-                    if model is None:
+                    if not self.model_path:
                         self.lose_manual_target()
-                    if selection is not None and selection[2].shape[:2] == shape:
+                    if (
+                        selection is not None
+                        and selection[2].shape[:2] == shape
+                        and (
+                            not designated
+                            or (
+                                selection[1] is self.requested_box
+                                and 0 <= started - selection[3] <= MAX_AGE_S
+                            )
+                        )
+                    ):
+                        self.manual_target_lost = False
                         template, previous, motion_frame, motion_time = selection
                         recent_template = template
-                        last_seen = tracking_time
+                        last_seen = motion_time if designated else tracking_time
                         x1, y1, x2, y2 = previous
-                        signature = color_signature(motion_frame[y1:y2, x1:x2])
-                        self.manual_target_lost = False
+                        if designated:
+                            yolo = DesignatedDrone(motion_frame, previous)
+                            motion_frame = None
+                        else:
+                            signature = color_signature(motion_frame[y1:y2, x1:x2])
                         if tracker is not None:
                             tracker.init(motion_frame, (x1, y1, x2 - x1, y2 - y1))
                             tracker_ready = True
                 except queue.Empty:
                     pass
+                if (
+                    designated
+                    and yolo.confirmed_box is None
+                    and tracking_time - last_seen > MAX_AGE_S
+                ):
+                    previous = None
+                    self.lose_manual_target()
+                run_detector = model is not None and (
+                    not designated
+                    or (
+                        template is not None
+                        and yolo.original_box is self.requested_box
+                        and captured >= motion_time
+                    )
+                )
                 if previous is not None and tracking_time - last_seen > MAX_AGE_S:
                     if not yolo.required:
                         yolo.lose()
@@ -1037,11 +1236,13 @@ class CameraSession:
                     <= 0.08
                 )
                 yolo_candidate = yolo.candidate_for(tracking_time)
-                if model is not None and yolo_candidate is not None:
+                if run_detector and yolo_candidate is not None:
                     region = target_crop(yolo_candidate, shape)
+                elif designated and previous is not None and yolo.confirmed_box is None:
+                    region = target_crop(previous, shape)
                 elif not searching and (model is None or small):
                     region = target_crop(search_box, shape)
-                elif searching and (model is not None or template is not None):
+                elif searching and (run_detector or template is not None):
                     tiles = search_tiles(shape)
                     scan_slot, local_step = scan_index, 0
                     if model is not None and small and recent:
@@ -1215,26 +1416,28 @@ class CameraSession:
                                 method = "재획득"
                             else:
                                 candidate, detection, method = detection, None, "재획득 확인 중"
-                else:
+                elif run_detector:
                     regions = (region,)
                     if region != whole and (
                         yolo_candidate is not None
-                        or (previous is not None and yolo.appearance is not None)
+                        or (previous is not None and (designated or yolo.appearance is not None))
                     ):
                         regions = (whole, region) if yolo.appearance_required else (region, whole)
                     height, width = shape
                     raw_count = eligible_count = 0
+                    # Whole-frame and native-crop candidates are evidence from one observation.
+                    regions_by_box = {} if designated else None
                     for region in regions:
                         x1, y1, x2, y2 = region
                         crop = frame[y1:y2, x1:x2]
-                        boxes = model.predict(
-                            crop,
-                            conf=self.threshold,
-                            classes=drone_classes,
-                            device=inference_device,
-                            imgsz=640,
-                            verbose=False,
-                        )[0].boxes
+                        try:
+                            boxes = predict_boxes(crop)
+                        except Exception as exc:
+                            if detector_started:
+                                raise
+                            model, inference_device, drone_classes = self.fall_back_from_coreml(exc)
+                            boxes = predict_boxes(crop)
+                        detector_started = True
                         detections = []
                         saw_valid_box = False
                         coords_list = boxes.xyxy.cpu().tolist()
@@ -1257,6 +1460,10 @@ class CameraSession:
                                     continue
                                 detections.append(box)
                         eligible_count = max(eligible_count, len(detections))
+                        if regions_by_box is not None:
+                            for box in detections:
+                                regions_by_box.setdefault(box, []).append(region)
+                            continue
                         selected = yolo.select(
                             detections,
                             previous,
@@ -1276,7 +1483,14 @@ class CameraSession:
                             and not first_recovery_crop
                         ):
                             break
+                    if regions_by_box is not None:
+                        selected = yolo.select_from_views(
+                            regions_by_box, previous, yolo_candidate, frame
+                        )
+                        region = regions_by_box[selected][0] if selected is not None else whole
                     detection, method = yolo.observe(selected, tracking_time)
+                else:
+                    method = "지정 대기"
                 appearance = None
                 if model is not None and detection is not None:
                     if box_inside_frame(detection, shape):
@@ -1295,6 +1509,9 @@ class CameraSession:
                     tracker.init(frame, (x1, y1, x2 - x1, y2 - y1))
                     tracker_ready = True
                 finished = time.monotonic()
+                if designated and run_detector and yolo.original_box is not self.requested_box:
+                    detection, run_detector, method = None, False, "지정 대기"
+                    self.lose_manual_target()
                 if model is not None and detection is not None and not self.stop.is_set():
                     self.metrics.yolo_observed(captured, finished)
                 if not video_input and finished - captured > MAX_AGE_S:
@@ -1326,10 +1543,18 @@ class CameraSession:
                             pending = None
                             if template is not None:
                                 method = "재검색"
+                elif (
+                    designated
+                    and detection is None
+                    and (yolo.confirmed_box is not None or (run_detector and yolo.ambiguous))
+                ):
+                    self.lose_manual_target()
                 source_detection = source_box(detection, shape[0], flip_vertical)
-                if model is not None:
+                if run_detector:
                     if not video_input and finished - captured > MAX_AGE_S:
                         stage = "stale"
+                    elif selected is not None and method == "재검색":
+                        stage = "filtered"
                     elif selected is not None:
                         stage = "confirmed" if detection is not None else "confirming"
                     elif eligible_count:
@@ -1350,7 +1575,7 @@ class CameraSession:
                         controller.stop()
                     else:
                         motor_box = detection
-                        if model is None and self.manual_target_lost:
+                        if not self.model_path and self.manual_target_lost:
                             motor_box = None
                         controller.update(
                             self.video_timestamp if video_input else captured,
@@ -1378,6 +1603,8 @@ class CameraSession:
             self.errors.put(f"추적 오류: {exc}")
             self.request_stop()
         finally:
+            if self.metrics.recording is not None:
+                self.metrics.recording.worker_ends.append(time.monotonic())
             if self.pan_tilt is not None:
                 self.pan_tilt.stop()
 
@@ -1387,11 +1614,16 @@ class CameraSession:
     def finish(self):
         if self.metrics.ended is not None:
             return
-        self.metrics.finish()
+        recording = self.metrics.recording
+        self.metrics.finish(max(recording.worker_ends, default=None) if recording else None)
         if self.collector is not None:
             self.metrics.settings.update(
                 collection_path=str(self.collector.root), collection_error=self.collector.error
             )
+        if self.metrics.recording is not None:
+            self.metrics.recording.finish(self.metrics)
+            self.metrics.recording = None
+        if self.collector is not None:
             try:
                 with (self.collector.root / "measurement.json").open("x", encoding="utf-8") as file:
                     json.dump(
@@ -1444,6 +1676,8 @@ class CameraGUI:
         self.camera = tk.StringVar(value="카메라 목록 조회 중…")
         self.source = tk.StringVar(value="camera")
         self.flip_vertical = tk.BooleanVar(value=False)
+        self.save_with_video = tk.BooleanVar(value=False)
+        self.recording_label = tk.StringVar(value="영상·측정 함께 저장")
         self.video_flip_vertical = tk.BooleanVar(value=False)
         self.camera.trace_add("write", self.camera_changed)
         self.page = tk.StringVar(value="tracking")
@@ -1451,7 +1685,10 @@ class CameraGUI:
         self.model = tk.StringVar(value=str(default_model) if default_model else "")
         self.threshold = tk.StringVar(value="0.25" if default_model else "0.65")
         self.device = tk.StringVar(value="mps" if sys.platform == "darwin" else "cpu")
-        self.use_coreml = tk.BooleanVar(value=False)
+        self.use_coreml = tk.BooleanVar(value=coreml_ready(default_model))
+        self.coreml_overridden = False
+        self.has_drone_model = bool(default_model)
+        self.model.trace_add("write", self.model_changed)
         self.resolution = tk.StringVar(value="1080p · 60fps")
         self.preview_fps = tk.StringVar(value="60")
         self.video_name = tk.StringVar(value="테스트할 동영상을 선택하세요")
@@ -1679,6 +1916,11 @@ class CameraGUI:
         )
         self.camera_mode_select = self.camera_mode_selector(self.camera_row)
         self.camera_mode_select.grid(row=1, column=1, sticky="ew", pady=(8, 0))
+        record_check = ttk.Checkbutton(
+            self.camera_row, textvariable=self.recording_label, variable=self.save_with_video
+        )
+        record_check.grid(row=2, column=0, columnspan=2, sticky="w", pady=(8, 0))
+        self.settings_widgets.append(record_check)
         self.video_row = ttk.Frame(controls, style="Card.TFrame")
         self.video_row.columnconfigure(0, weight=1)
         ttk.Label(
@@ -1796,13 +2038,16 @@ class CameraGUI:
             self.settings_widgets.append(widget)
         if supports_coreml():
             coreml = ttk.Checkbutton(
-                self.advanced_fields, text="자동 검출에 Core ML 사용", variable=self.use_coreml
+                self.advanced_fields,
+                text="드론 검출에 Core ML 사용",
+                variable=self.use_coreml,
+                command=self.keep_coreml_selection,
             )
             coreml.grid(row=3, column=0, columnspan=2, sticky="w", pady=4)
             self.settings_widgets.append(coreml)
         ttk.Label(
             self.tracking_panel,
-            text="수동 지정은 영상에서 대상을 드래그하세요.\n"
+            text="수동 지정은 추적할 드론 한 대를 드래그하세요.\n"
             "동영상 테스트는 자동 검출을 사용합니다.",
             style="Muted.TLabel",
             background="#f7f9fc",
@@ -2063,9 +2308,28 @@ class CameraGUI:
             self.panel_view.configure(width=width, scrollregion=region)
             self.panel_layout = width, region
 
+    def update_coreml_default(self, *_args):
+        if not self.coreml_overridden:
+            self.use_coreml.set(coreml_ready(self.model.get()))
+
+    def model_changed(self, *_args):
+        has_model = bool(self.model.get().strip())
+        if has_model != self.has_drone_model and self.mode.get() == "수동 지정":
+            if self.threshold.get() == ("0.65" if has_model else "0.25"):
+                self.threshold.set("0.25" if has_model else "0.65")
+        self.has_drone_model = has_model
+        self.update_coreml_default()
+        self.update_advanced_summary()
+
+    def keep_coreml_selection(self):
+        self.coreml_overridden = True
+
     def update_advanced_summary(self, *_args):
-        automatic = self.source.get() == "video" or self.mode.get() == "YOLO 자동 검출"
-        device = "Core ML" if automatic and self.use_coreml.get() else self.device.get().upper()
+        device = (
+            "Core ML"
+            if self.model.get().strip() and self.use_coreml.get()
+            else self.device.get().upper()
+        )
         self.advanced_summary.set(
             f"임계값 {self.threshold.get()} · 장치 {device}\n화면 {self.preview_fps.get()}fps"
         )
@@ -2282,7 +2546,9 @@ class CameraGUI:
             self.model.set(path)
 
     def change_mode(self, _event=None):
-        self.threshold.set("0.25" if self.mode.get() == "YOLO 자동 검출" else "0.65")
+        self.threshold.set(
+            "0.25" if self.mode.get() == "YOLO 자동 검출" or self.model.get().strip() else "0.65"
+        )
         self.update_segments()
 
     def start(self, video_path=None):
@@ -2305,11 +2571,22 @@ class CameraGUI:
             if self.preview_fps.get() not in ("30", "60"):
                 raise ValueError("화면 목표 FPS는 30 또는 60을 선택하세요.")
             model = None
-            if video_path is not None or self.mode.get() == "YOLO 자동 검출":
-                path = Path(self.model.get()).expanduser()
+            automatic = video_path is not None or self.mode.get() == "YOLO 자동 검출"
+            if automatic or self.model.get().strip():
+                path = Path(self.model.get().strip()).expanduser()
                 if path.suffix.lower() != ".pt" or not path.is_file():
                     raise ValueError("기존 로컬 드론 학습 .pt 파일을 선택하세요.")
                 model = str(path.resolve())
+                self.update_coreml_default()
+            recording_parent = None
+            if video_path is None and self.save_with_video.get():
+                from tkinter import filedialog
+
+                recording_parent = filedialog.askdirectory(
+                    title="추적 영상과 측정 기록을 저장할 폴더 선택"
+                )
+                if not recording_parent or not self.input_idle:
+                    return
             self.frame = None
             self.result = None
             self.selection_time = time.monotonic()
@@ -2323,18 +2600,28 @@ class CameraGUI:
                 backgrounds = self.background_appearances or camera_backgrounds(
                     camera, model, flip_vertical
                 )
+            device = self.device.get()
+            use_coreml = model is not None and self.use_coreml.get()
             self.session = CameraSession(
                 camera if video_path is None else None,
-                model,
+                model if automatic else None,
                 threshold,
-                "coreml" if model and self.use_coreml.get() else self.device.get(),
+                "coreml" if use_coreml else device,
                 resolution,
                 capture_fps=capture_fps,
+                recording_parent=recording_parent,
+                manual_detector_path=None if automatic else model,
                 video_path=video_path,
                 flip_vertical=flip_vertical,
                 background_appearances=backgrounds,
+                coreml_fallback_device=device
+                if use_coreml and not self.coreml_overridden
+                else None,
             )
             self.metrics = self.session.metrics
+            self.recording_label.set(
+                "영상·측정 녹화 중" if recording_parent else "영상·측정 함께 저장"
+            )
             self.metrics.settings["preview_target_fps"] = int(self.preview_fps.get())
             self.save_metrics_button.configure(state="disabled")
             self.evaluate_button.configure(state="disabled")
@@ -2345,7 +2632,7 @@ class CameraGUI:
             self.update_input_controls()
             self.lock_settings(True)
             self.stop_button.configure(state="normal")
-            self.clear_button.configure(state="normal" if model is None else "disabled")
+            self.clear_button.configure(state="disabled" if automatic else "normal")
             self.run_state.set("●  준비 중")
             self.set_observation("입력 연결 중")
             self.actual_resolution.set("—")
@@ -2355,7 +2642,7 @@ class CameraGUI:
                 if video_path is not None
                 else f"{self.camera.get()} 연결 중…"
             )
-        except ValueError as exc:
+        except (OSError, ValueError) as exc:
             messagebox.showerror("설정 확인", str(exc))
 
     def stop(self):
@@ -2511,6 +2798,7 @@ class CameraGUI:
             )
 
     def save_metrics(self):
+        from tempfile import NamedTemporaryFile
         from tkinter import filedialog, messagebox
 
         if self.session is not None or self.metrics is None:
@@ -2523,16 +2811,38 @@ class CameraGUI:
             filetypes=[("JSON", "*.json")],
         )
         if path:
+            temporary = None
             try:
-                Path(path).write_text(
-                    json.dumps(
-                        self.metrics.report(), ensure_ascii=False, indent=2, allow_nan=False
-                    ),
-                    encoding="utf-8",
-                )
+                destination = Path(path)
+                if destination.is_file():
+                    paired = self.metrics.settings.get("tracking_recording")
+                    if paired:
+                        full_record = Path(paired["directory"]) / "measurement.json"
+                        if full_record.is_file() and destination.samefile(full_record):
+                            self.status.set(f"영상과 함께 저장된 전체 측정 기록 · {full_record}")
+                            return
+                    bundle_record = destination.parent / "measurement.json"
+                    if (
+                        (destination.parent / "review.html").is_file()
+                        and bundle_record.is_file()
+                        and destination.samefile(bundle_record)
+                    ):
+                        raise ValueError("영상에 연결된 측정 기록입니다. 다른 이름으로 저장하세요.")
+                # Replace only the chosen name; another recording can share its inode.
+                with NamedTemporaryFile(
+                    mode="w", encoding="utf-8", dir=destination.parent, delete=False
+                ) as file:
+                    temporary = Path(file.name)
+                    json.dump(
+                        self.metrics.report(), file, ensure_ascii=False, indent=2, allow_nan=False
+                    )
+                temporary.replace(destination)
                 self.status.set("측정 JSON 저장 완료")
             except (OSError, ValueError) as exc:
                 messagebox.showerror("측정 저장 실패", str(exc))
+            finally:
+                if temporary is not None:
+                    temporary.unlink(missing_ok=True)
 
     def evaluate_metrics(self):
         from tkinter import filedialog, messagebox
@@ -2554,6 +2864,7 @@ class CameraGUI:
                 messagebox.showerror("평가 실패", str(exc))
 
     def interrupt_manual_tracking(self):
+        self.session.requested_box = None
         self.session.manual_displayed_at = None
         motor_panel = getattr(self, "motor_panel", None)
         if motor_panel is not None:
@@ -2619,6 +2930,7 @@ class CameraGUI:
                 self.status.set("무늬가 너무 적습니다. 드론 외형이 들어오도록 다시 지정하세요.")
             else:
                 self.selection_time = time.monotonic()
+                self.session.requested_box = box
                 put_latest(self.session.selections, (template, box, self.frame, self.last_display))
                 self.result = None
                 self.render_key = None
@@ -2633,7 +2945,12 @@ class CameraGUI:
             motor_panel.poll()
         session = self.session
         if session is not None:
+            if "coreml_fallback" in session.metrics.settings and self.use_coreml.get():
+                self.use_coreml.set(False)
             video_input = session.metrics.settings.get("source_type") == "video_test"
+            recording = getattr(session.metrics, "recording", None)
+            if recording is not None and (recording.error or recording.journal_error):
+                set_if_changed(self.recording_label, "영상·측정 저장 오류")
             try:
                 error = session.errors.get_nowait()
                 self.stop()
@@ -2657,10 +2974,11 @@ class CameraGUI:
                 or self.preview_fps.get() == "30"
             )
             if session.stop.is_set():
-                if not session.alive():
+                if not self.closing and not session.alive():
                     session.finish()
                     self.metrics = session.metrics
                     self.session = None
+                    self.recording_label.set("영상·측정 함께 저장")
                     self.save_metrics_button.configure(state="normal")
                     self.evaluate_button.configure(state="normal")
                     self.collect_button.configure(state="disabled")
@@ -2687,6 +3005,7 @@ class CameraGUI:
                             if video_input
                             else "정지 · 카메라 해제 완료"
                         )
+                    self.report_recording()
             elif pause_preview:
                 if self.frame is not None:
                     self.set_observation("스크롤 중 · 미리보기 대기")
@@ -2754,7 +3073,9 @@ class CameraGUI:
                     )
                     state = "대상 추적 중" if detection else "대상 미관측"
                     if observation and not detection:
-                        if observation[5] == "재검색":
+                        if observation[5] == "지정 대기":
+                            state = "대상 지정 대기"
+                        elif observation[5] == "재검색":
                             state = "대상 소실 · 재검색"
                         elif observation[5].startswith("재획득 확인 중"):
                             state = observation[5]
@@ -2954,6 +3275,19 @@ class CameraGUI:
         self.stop()
         self.finish_close()
 
+    def report_recording(self):
+        saved = self.metrics.settings.get("tracking_recording") if self.metrics else None
+        if saved:
+            reason = saved["error"] or self.metrics.error
+            if reason:
+                from tkinter import messagebox
+
+                message = f"{reason}\n기록 폴더 · {saved['directory']}"
+                self.status.set(message)
+                messagebox.showwarning("추적 녹화 결과 확인", message, parent=self.root)
+            else:
+                self.status.set(f"영상·측정 저장 완료 · {saved['directory']}")
+
     def finish_close(self):
         motor_panel = getattr(self, "motor_panel", None)
         self.recording_page.poll()
@@ -2970,6 +3304,8 @@ class CameraGUI:
         else:
             if self.session is not None:
                 self.session.finish()
+                self.session = None
+                self.report_recording()
             self.scanning_cameras = False
             self.root.destroy()
 

@@ -231,8 +231,10 @@ void handleCommand(char *line) {
   if (count == 2 && strcmp(parts[0], "HELLO") == 0 && validToken(parts[1])) {
     stopMotion();
     if (ready && (!configured(false) || !currentOutputMatches())) fail();
-    strcpy(session, parts[1]);
-    lastSequence = 0;
+    if (strcmp(session, parts[1]) != 0) {
+      strcpy(session, parts[1]);
+      lastSequence = 0;
+    }
     Serial.print(F("READY,SERVO0_SAFE,")); Serial.print(session); Serial.print(',');
     Serial.print(ready ? F("OK,") : F("FAULT,")); Serial.println(targetTicks);
     return;

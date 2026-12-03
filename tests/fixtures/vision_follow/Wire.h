@@ -6,12 +6,13 @@
 #include <vector>
 using byte = uint8_t;
 #define F(value) value
-extern unsigned long fakeTime, readDelay;
+extern unsigned long fakeTime, readDelay, writeDelay;
 extern bool online, timeoutFlag;
 extern byte registers_[256], dirty[2];
-extern int pwmWrites, failByte;
+extern int pwmWrites, failByte, maxVisibleStep;
 extern uint16_t visible[2];
 inline unsigned long millis() { return fakeTime; }
+inline uint32_t micros() { return uint32_t(fakeTime * 1000UL); }
 struct SerialMock {
   std::deque<char> input;
   std::string output;
@@ -37,7 +38,7 @@ struct WireMock {
     uint16_t ticks = registers_[base + 2] | (uint16_t(registers_[base + 3]) << 8);
     assert(ticks >= 80 && ticks <= 330);
     int delta = int(ticks) - int(visible[channel]);
-    assert(delta >= -1 && delta <= 1);
+    assert(delta >= -maxVisibleStep && delta <= maxVisibleStep);
     visible[channel] = ticks; dirty[channel] = 0; ++pwmWrites;
   }
   int endTransmission(bool = true) {
@@ -51,6 +52,7 @@ struct WireMock {
       return 0;
     }
     assert((reg == 6 || reg == 10) && bytes.size() == 5 && registers_[1] == 12);
+    fakeTime += writeDelay; writeDelay = 0;
     byte ch = (reg - 6) / 4;
     // NXP 7.3.2 note 3: partial register writes do not latch a new PWM output in ACK mode.
     for (byte i = 0; i < 4; ++i) {

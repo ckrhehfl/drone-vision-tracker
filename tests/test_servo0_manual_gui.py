@@ -236,6 +236,7 @@ class FakeDualServo(FakeServo):
     def __init__(self, sketch="SERVO01_PAIR"):
         super().__init__(-1)
         self.sketch = sketch
+        self.limits = "80,330,80,330"
         self.ticks_by_channel = [-1, -1]
         self.channel = 0
         self.incoming = bytearray(f"BOOT,{sketch}\n".encode())
@@ -247,7 +248,8 @@ class FakeDualServo(FakeServo):
             return len(data)
         self.commands.append((command, self.channel, *args[1:]))
         if command == "HELLO":
-            reply = f"READY,{self.sketch},{token},OK,-1\n"
+            limits = f"LIMITS,{token},{self.limits}\n" if self.limits is not None else ""
+            reply = limits + f"READY,{self.sketch},{token},OK,-1\n"
         else:
             sequence, *values = args
             if command == "CHANNEL":
@@ -286,16 +288,199 @@ class FakeDualServo(FakeServo):
         return len(data)
 
 
-def dual_connected(sketch="SERVO01_PAIR"):
+def dual_connected(sketch="SERVO01_PAIR", *, limits="80,330,80,330"):
     from tools.servo01_manual_gui import Servo01Control, Servo01Link
 
     clock, device = Clock(), FakeDualServo(sketch)
+    device.limits = limits
     link = Servo01Link(device, clock)
     control = Servo01Control(link, clock)
     clock.advance(2)
     control.poll()
     control.poll()
     return clock, device, link, control
+
+
+@pytest.mark.parametrize("dual", [False, True])
+@pytest.mark.parametrize("seen_by", ["arm_snapshot", "awaiting_ack"])
+def test_held_key_needs_a_real_release_after_arm(monkeypatch, dual, seen_by):
+    from tools.servo0_manual_gui import Servo0Window
+    from tools.servo01_manual_gui import Servo01Window
+
+    clock, device, link, control = dual_connected() if dual else connected()
+    cls = Servo01Window if dual else Servo0Window
+    window = cls.__new__(cls)
+    window.link, window.control, window.notice = link, control, GuiValue()
+    if dual:
+        link.initialize(90)
+        control.poll()
+        window.range_confirmed, window.auto_home = GuiValue(True), GuiValue(False)
+    monkeypatch.setattr(
+        "tools.servo0_manual_gui.held_direction_keys",
+        lambda keys: ("left",) if seen_by == "arm_snapshot" else (),
+    )
+    idle = {}
+
+    def after_idle(callback, *args):
+        job = object()
+        idle[job] = lambda: callback(*args)
+        return job
+
+    window.release_jobs = {}
+    window.pad = SimpleNamespace(
+        focus_set=lambda: None, after_idle=after_idle, after_cancel=idle.pop
+    )
+    key = SimpleNamespace(keysym="Left", state=0)
+    device.delay_command = "ARM"
+    window.arm()
+    assert link.pending == "ARM"
+    if seen_by == "awaiting_ack":
+        window.press(key)
+    device.incoming.extend(device.delayed)
+    control.poll()
+    assert link.armed
+    window.release(key)
+    window.press(key)  # A synthetic autorepeat release/press in the same Tk turn.
+    assert not idle
+    clock.advance(0.14)
+    control.poll()
+    control.poll()
+    assert not any(c[0] == "STEP" or (c[0] == "PAIR" and c[-1] != "00") for c in device.commands)
+    window.release(key)
+    job, callback = idle.popitem()
+    callback()
+    window.press(key)
+    clock.advance(0.14)
+    control.poll()
+    assert device.commands[-1] == (("PAIR", 0, "+0") if dual else ("STEP", "+"))
+
+
+@pytest.mark.parametrize("command", ["SET", "HOME"])
+@pytest.mark.parametrize("stop_write_fails", [False, True])
+def test_lost_motion_ack_attempts_stop_before_closing(command, stop_write_fails):
+    if command == "SET":
+        clock, device, link, control = connected()
+    else:
+        clock, device, link, control = dual_connected("SERVO01_HOME")
+        link.initialize(90)
+        control.poll()
+        link.select(1)
+        control.poll()
+        link.initialize_tilt(205)
+        control.poll()
+    arm(control)
+    device.delay_command = command
+    assert link.move_to(160) if command == "SET" else link.home()
+    original = device.write
+    calls = []
+
+    def write(data):
+        calls.append((data.decode().strip(), device.closed))
+        if stop_write_fails:
+            raise OSError("mock wire disconnected")
+        return original(data)
+
+    device.write = write
+    clock.advance(0.31)
+    control.poll()
+    control.poll()
+    assert calls == [(f"STOP,{link.session}", False)]
+    assert device.closed and link.device is None and not link.ready and not link.armed
+
+
+@pytest.mark.parametrize("panel", ["single", "dual"])
+@pytest.mark.parametrize("interruption", ["stop", "focus", "reconnect"])
+def test_init_dialog_result_belongs_to_its_live_request(monkeypatch, panel, interruption):
+    from tkinter import simpledialog
+
+    from tools.servo0_manual_gui import Servo0Window
+    from tools.servo01_manual_gui import Servo01Window
+
+    connect = dual_connected if panel == "dual" else lambda: connected(-1)
+    cls = Servo01Window if panel == "dual" else Servo0Window
+    window = cls.__new__(cls)
+    _, device, window.link, window.control = connect()
+    window.notice, window.status, window.power_reset = GuiValue(), GuiValue(), GuiValue(True)
+    window.pending_init, window.range_confirmed = None, GuiValue(True)
+    window.window, window.embedded, window.reported_fault = DummyWindow(), False, False
+    devices = [device]
+    value = 205 if panel == "dual" else 90
+    initialize = window.initialize_tilt if panel == "dual" else window.initialize
+
+    def cancelled(*args, **kwargs):
+        if interruption == "reconnect":
+            _, new_device, window.link, window.control = connect()
+            devices.append(new_device)
+        elif interruption == "focus":
+            window.check_focus()
+        else:
+            window.stop()
+        return value
+
+    monkeypatch.setattr(simpledialog, "askinteger", cancelled)
+    initialize()
+    window.poll()
+    assert not any(cmd[0] in {"CHANNEL", "INIT"} for d in devices for cmd in d.commands)
+    monkeypatch.setattr(simpledialog, "askinteger", lambda *args, **kwargs: value)
+    initialize()
+    window.poll()
+    window.poll()
+    assert sum(c[0] == "INIT" for c in devices[-1].commands) == 1
+
+
+def test_only_the_panels_own_initialization_dialog_keeps_focus(monkeypatch):
+    from tkinter import simpledialog
+
+    from tools.servo0_manual_gui import Servo0Window
+
+    win = Servo0Window.__new__(Servo0Window)
+    _, _, win.link, win.control = connected(-1)
+    win.embedded, win.window = True, DummyWindow()
+    win.init_request = object()
+
+    class Dialog:
+        master = win.window
+
+    dialog = Dialog()
+    monkeypatch.setattr(simpledialog, "Dialog", Dialog)
+    win.window.focus_get = lambda: SimpleNamespace(winfo_toplevel=lambda: dialog)
+    win.check_focus()
+    assert win.init_request is not None
+    dialog.master = object()
+    win.check_focus()
+    assert win.init_request is None and win.control.lock_requested
+
+
+@pytest.mark.parametrize(
+    "limits", [None, "80,330,200", "79,330,200,210", "100,90,200,210", "80,330,200,9999"]
+)
+def test_missing_or_invalid_installation_envelope_keeps_the_link_closed(limits):
+    _, device, link, _ = dual_connected(limits=limits)
+    assert device.closed and not link.ready and link.bounds is None
+    assert [c[0] for c in device.commands] == ["HELLO"]
+
+
+def test_custom_bounds_protect_initialization_numeric_targets_and_home():
+    _, device, link, control = dual_connected("SERVO01_HOME", limits="195,215,210,220")
+    with pytest.raises(ValueError):
+        link.initialize(0)
+    assert link.initialize(90)
+    control.poll()
+    assert link.select(1)
+    control.poll()
+    with pytest.raises(ValueError):
+        link.initialize_tilt(205)
+    assert link.initialize_tilt(215)
+    control.poll()
+    arm(control)
+    with pytest.raises(ValueError):
+        control.move_to(180)
+    with pytest.raises(ValueError):
+        control.begin_home()
+    with pytest.raises(ValueError):
+        link.home()
+    control.poll()
+    assert control.goal is None and not any(c[0] in {"SET", "HOME"} for c in device.commands)
 
 
 @pytest.mark.parametrize(("released", "channel", "remaining"), [("a", "0", "0+"), ("w", "1", "+0")])
@@ -707,7 +892,7 @@ def test_pending_initial_output_is_cancelled_by_stop_or_focus_loss(channel, stop
     window.notice = GuiValue()
     window.power_reset = GuiValue(True)
     window.reported_fault = False
-    window.pending_init = (channel, 90 if channel == 0 else 205)
+    window.pending_init = (link, channel, 90 if channel == 0 else 205)
     if channel == 1:
         device.delay_command = "CHANNEL"
         assert link.select(1)
@@ -734,6 +919,7 @@ def test_tilt_initialization_does_not_prefill_an_unverified_position(monkeypatch
     window.window = DummyWindow()
     window.notice = GuiValue()
     window.pending_init = None
+    window.range_confirmed = GuiValue(True)
     calls = []
     monkeypatch.setattr(simpledialog, "askinteger", lambda *args, **kwargs: calls.append(kwargs))
     window.begin_initialize(1)
@@ -751,6 +937,7 @@ def test_embedded_initialization_keeps_panel_focus_after_dialog(monkeypatch, cha
     window = Servo01Window.__new__(Servo01Window)
     window.embedded, window.body, window.closed = True, object(), False
     window.link, window.control, window.pending_init = link, control, None
+    window.range_confirmed = GuiValue(True)
     window.notice, window.status = GuiValue(), GuiValue()
     window.reported_fault, window.power_reset = False, GuiValue(True)
     window.window = SimpleNamespace(after=lambda *_args: None)
@@ -821,6 +1008,7 @@ def auto_home_window(sketch="SERVO01_HOME"):
     clock, device, link, control = dual_connected(sketch)
     window = Servo01Window.__new__(Servo01Window)
     window.link, window.control = link, control
+    window.range_confirmed = GuiValue(True)
     window.window, window.pad = DummyWindow(), SimpleNamespace(focus_set=lambda: None)
     window.closed, window.reported_fault = False, False
     window.status, window.notice, window.power_reset = GuiValue(), GuiValue(), GuiValue(True)
@@ -861,8 +1049,10 @@ def test_reconnecting_with_saved_home_requires_fresh_arm(monkeypatch, tmp_path):
     save_auto_home(True, path)
     _clock, _device, link, control = dual_connected("SERVO01_HOME")
     window = Servo01Window.__new__(Servo01Window)
+    window.range_confirmed = GuiValue(True)
     window.link, window.control = None, None
     window.reverse, window.auto_home = GuiValue(False), GuiValue(load_auto_home(path))
+    window.notice = GuiValue()
     window.auto_start_pending = False
 
     def fake_connect(self):
@@ -873,6 +1063,10 @@ def test_reconnecting_with_saved_home_requires_fresh_arm(monkeypatch, tmp_path):
     assert not window.auto_start_pending
     window.advance_auto_home()
     assert not any(cmd[0] in {"INIT", "ARM", "HOME"} for cmd in _device.commands)
+    assert not window.range_confirmed.get()
+    window.arm()
+    assert not window.auto_start_pending
+    window.range_confirmed.set(True)
     window.arm()
     assert window.auto_start_pending
 

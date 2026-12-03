@@ -198,6 +198,8 @@ def camera_controls():
     app.selected_camera_name = None
     app.drag_start = None
     app.next_poll = 0.0
+    app.coreml_overridden = False
+    app.has_drone_model = False
     for name in (
         "camera",
         "status",
@@ -224,6 +226,7 @@ def camera_controls():
         "heading",
         "advanced_summary",
         "flip_check",
+        "recording_label",
     ):
         setattr(app, name, Control())
     for name, value in (
@@ -236,6 +239,7 @@ def camera_controls():
         ("preview_fps", "60"),
         ("source", "camera"),
         ("flip_vertical", False),
+        ("save_with_video", False),
         ("video_flip_vertical", False),
         ("page", "tracking"),
     ):
@@ -249,6 +253,34 @@ def camera_controls():
         create_text=lambda *args, **kwargs: None,
     )
     return app
+
+
+@pytest.mark.parametrize("choose_folder", [True, False])
+def test_tracking_recording_uses_the_selected_folder_or_cancels_start(
+    camera_controls, monkeypatch, tmp_path, choose_folder
+):
+    from unittest.mock import Mock
+
+    app = camera_controls
+    app.cameras["USB"] = {"index": 2, "name": "USB"}
+    app.camera.set("USB")
+    app.save_with_video.set(True)
+    start = Mock(return_value=SimpleNamespace(metrics=SessionMetrics()))
+    folder = Mock(return_value=str(tmp_path) if choose_folder else "")
+    monkeypatch.setattr("tools.camera_gui.CameraSession", start)
+    monkeypatch.setitem(
+        sys.modules,
+        "tkinter",
+        SimpleNamespace(messagebox=None, filedialog=SimpleNamespace(askdirectory=folder)),
+    )
+    app.start_selected()
+    folder.assert_called_once()
+    if choose_folder:
+        assert start.call_args.kwargs["recording_parent"] == str(tmp_path)
+        assert app.recording_label.get() == "영상·측정 녹화 중"
+    else:
+        start.assert_not_called()
+        assert app.session is None
 
 
 def test_panel_layout_updates_only_when_panel_dimensions_change(camera_controls):
@@ -367,7 +399,7 @@ def test_camera_start_passes_selected_identity_and_locks_menu(
     camera = {"id": "usb", "index": 7, "name": "Webcam"}
     app, calls, errors = camera_controls, [], []
     app.device.set(device)
-    app.use_coreml.set(True)  # Saved preference is only for automatic detection.
+    app.use_coreml.set(True)  # A model-free session keeps its feature tracker device.
     app.resolution.set(mode)
     app.preview_fps.set(fps)
     app.cameras["USB 카메라 · Webcam"] = camera
@@ -389,9 +421,12 @@ def test_camera_start_passes_selected_identity_and_locks_menu(
             (camera, None, 0.65, device, resolution),
             {
                 "capture_fps": capture_fps,
+                "recording_parent": None,
+                "manual_detector_path": None,
                 "video_path": None,
                 "flip_vertical": False,
                 "background_appearances": (),
+                "coreml_fallback_device": None,
             },
         )
     ]
@@ -465,6 +500,85 @@ def test_close_stops_workers_before_destroying_window(camera_controls, alive):
     else:
         assert not callbacks
     assert destroyed == stop_calls == [True]
+
+
+@pytest.mark.parametrize("poll_first", [True, False])
+def test_close_reports_paired_recording_write_error_once_before_destroy(
+    camera_controls, monkeypatch, poll_first
+):
+    from unittest.mock import Mock
+
+    app = camera_controls
+    app.closing = True
+    app.root = Mock()
+    app.metrics = SessionMetrics(
+        {"tracking_recording": {"error": "저장 공간 부족", "directory": "로컬 녹화 폴더"}}
+    )
+    session = app.session = SimpleNamespace(
+        metrics=app.metrics,
+        collector=None,
+        alive=lambda: False,
+        finish=Mock(),
+        errors=queue.Queue(),
+        stop=threading.Event(),
+    )
+    session.stop.set()
+    calls = []
+    monkeypatch.setitem(
+        sys.modules,
+        "tkinter",
+        SimpleNamespace(
+            messagebox=SimpleNamespace(showwarning=lambda title, msg, **kw: calls.append(msg))
+        ),
+    )
+    app.root.destroy.side_effect = lambda: calls.append("창 닫음")
+    if poll_first:
+        app.poll()
+    app.finish_close()
+    session.finish.assert_called_once()
+    assert len(calls) == 2 and "저장 공간 부족" in calls[0] and "로컬 녹화 폴더" in calls[0]
+    assert calls[1] == "창 닫음"
+
+
+def test_export_cannot_overwrite_the_full_paired_measurement(
+    camera_controls, monkeypatch, tmp_path
+):
+    app = camera_controls
+    app.metrics = SessionMetrics({"tracking_recording": {"directory": str(tmp_path)}})
+    full = tmp_path / "measurement.json"
+    full.write_bytes(b'{"frames":[{"frame_id":6001,"video_frame":5999}]}')
+    original = full.read_bytes()
+    (tmp_path / "review.html").touch()
+    alias = tmp_path / "same.json"
+    alias.hardlink_to(full)
+    mixed_case = tmp_path / "Measurement.json"
+    if not mixed_case.exists():
+        mixed_case.hardlink_to(full)
+    other_folder = tmp_path / "export"
+    other_folder.mkdir()
+    external_alias = other_folder / "summary.json"
+    external_alias.hardlink_to(full)
+    choices = iter([full, alias, full, alias, mixed_case, external_alias])
+    errors = []
+    monkeypatch.setitem(
+        sys.modules,
+        "tkinter",
+        SimpleNamespace(
+            filedialog=SimpleNamespace(asksaveasfilename=lambda **kw: str(next(choices))),
+            messagebox=SimpleNamespace(showerror=lambda title, msg: errors.append(msg)),
+        ),
+    )
+    app.save_metrics()
+    app.save_metrics()
+    assert not errors and full.read_bytes() == original
+    app.metrics = SessionMetrics()
+    for _ in range(3):
+        app.save_metrics()
+    assert len(errors) == 3 and full.read_bytes() == original
+    app.save_metrics()
+    assert len(errors) == 3 and full.read_bytes() == original
+    assert not external_alias.samefile(full)
+    assert json.loads(external_alias.read_text())["session_id"] == app.metrics.session_id
 
 
 def test_camera_picker_disables_start_on_listing_error(monkeypatch, camera_controls):
@@ -670,6 +784,39 @@ def test_yolo_reacquisition_discards_missing_changed_and_expired_candidates():
     target.observe(other, 0.5)
     assert target.candidate_for(1.01) is None
     assert target.observe(other, 1.02) == (None, "재획득 확인 중 (1/3)")
+
+
+def test_yolo_requires_a_strong_frame_to_acquire_but_keeps_a_weak_track(run_yolo_frames):
+    panel = (60, 12, 83, 34, 0.46)
+    faint = (16, 72, 36, 91, 0.27)
+    strong = (*faint[:4], 0.50)
+    frames = [[panel]] * 6 + [[faint], [strong], [faint], [faint], []] + [[faint]] * 3
+    frames.extend([[strong], [faint], [faint]])
+    results, measurements = run_yolo_frames([(i * 0.04, boxes) for i, boxes in enumerate(frames)])
+
+    assert [row[2] for row in results] == [None] * 8 + [faint, faint] + [None] * 6 + [faint]
+    assert measurements[5]["yolo"]["stage"] == measurements[13]["yolo"]["stage"] == "filtered"
+    assert results[-1][5] == "재획득"
+
+
+def test_yolo_preserves_a_higher_user_threshold_during_acquisition_and_tracking(run_yolo_frames):
+    box = (16, 72, 36, 91, 0.8)
+    weak = (*box[:4], 0.60)
+    boxes = [weak] * 3 + [box] * 4 + [weak]
+    results, _ = run_yolo_frames([(i * 0.04, [b]) for i, b in enumerate(boxes)], threshold=0.70)
+    assert [row[2] for row in results] == [None] * 5 + [box, box, None]
+
+
+@pytest.mark.parametrize("interruption", ["different_box", "expired"])
+def test_yolo_strong_score_expires_with_its_candidate(interruption):
+    target = YoloReacquisition()
+    strong = (10, 10, 30, 30, 0.80)
+    faint = (70, 70, 90, 90, 0.35) if interruption == "different_box" else (*strong[:4], 0.35)
+    start = 0.1 if interruption == "different_box" else 0.6
+    target.observe(strong, 0.0)
+    for i in range(3):
+        assert target.observe(faint, start + i * 0.05)[0] is None
+    assert target.required and target.candidate is None
 
 
 def test_yolo_repeated_large_background_cannot_replace_confirmed_target(run_yolo_frames):
@@ -2202,10 +2349,21 @@ def test_yolo_unavailable_gpu_stops_before_model_loading(monkeypatch, device):
     assert session.metrics.error and device.upper() in session.metrics.error
 
 
-@pytest.mark.parametrize("device", ["mps", "cpu", "cuda", "coreml"])
+@pytest.mark.parametrize(
+    ("device", "coreml_failure", "fallback"),
+    [
+        ("mps", None, None),
+        ("cpu", None, None),
+        ("cuda", None, None),
+        ("coreml", None, None),
+        ("coreml", "load", "mps"),
+        ("coreml", "predict", "mps"),
+        ("coreml", "predict", None),
+    ],
+)
 @pytest.mark.parametrize(("height", "width"), [(1080, 1920), (2160, 3840)])
 def test_yolo_switches_to_native_crop_and_keeps_camera_coordinates(
-    monkeypatch, device, height, width
+    monkeypatch, device, coreml_failure, fallback, height, width
 ):
     monkeypatch.setattr("tools.camera_gui.yolo_appearance", lambda *_: None)
     captured = 10.0
@@ -2222,7 +2380,7 @@ def test_yolo_switches_to_native_crop_and_keeps_camera_coordinates(
     calls = []
 
     def predict(crop, **kwargs):
-        assert kwargs["device"] == ("0" if device == "cuda" else device)
+        assert kwargs["device"] == ("0" if device == "cuda" else fallback or device)
         calls.append(crop.shape[:2])
         x, y = crop.offset
         coords = [[width - 40 - x, height - 40 - y, width - 20 - x, height - 20 - y]]
@@ -2235,11 +2393,20 @@ def test_yolo_switches_to_native_crop_and_keeps_camera_coordinates(
     detector = SimpleNamespace(task="detect", names={0: "drone"}, predict=predict)
 
     def pytorch_detector(path):
-        if device == "coreml":
-            pytest.fail("Core ML must not load the PyTorch detector")
+        assert device != "coreml" or fallback is not None
         return detector
 
-    monkeypatch.setattr("tools.coreml_detector.CoreMLDetector", lambda path: detector)
+    def fail_coreml(*args, **kwargs):
+        raise RuntimeError("Core ML runtime unavailable")
+
+    def coreml_detector(path):
+        if coreml_failure == "load":
+            fail_coreml()
+        if coreml_failure == "predict":
+            return SimpleNamespace(task="detect", names={0: "drone"}, predict=fail_coreml)
+        return detector
+
+    monkeypatch.setattr("tools.coreml_detector.CoreMLDetector", coreml_detector)
     monkeypatch.setitem(
         sys.modules,
         "torch",
@@ -2258,7 +2425,9 @@ def test_yolo_switches_to_native_crop_and_keeps_camera_coordinates(
     session.collection_lock = threading.Lock()
     session.metrics = SessionMetrics()
     session.model_path, session.threshold, session.device = "trusted-local.pt", 0.25, device
+    session.coreml_fallback_device = fallback
     session.background_appearances = ()
+    session.serial_write_lock = threading.Lock()
     session.stop = threading.Event()
     session.errors, session.selections = queue.Queue(), queue.Queue(maxsize=1)
     session.results = queue.Queue(maxsize=1)
@@ -2274,7 +2443,14 @@ def test_yolo_switches_to_native_crop_and_keeps_camera_coordinates(
 
     session.frames = SimpleNamespace(get=get)
     session.process()
+    if coreml_failure and fallback is None:
+        assert "Core ML runtime unavailable" in session.errors.get_nowait()
+        assert session.stop.is_set() and calls == []
+        return
     assert session.errors.empty(), list(session.errors.queue)
+    if fallback:
+        assert session.metrics.settings["device"] == fallback
+        assert session.metrics.settings["coreml_fallback"] == "Core ML runtime unavailable"
     assert calls == [(height, width)] + [(640, 640)] * 3
     result = session.results.get_nowait()
     assert result[1] == (height, width)
@@ -2302,6 +2478,7 @@ def run_yolo_frames(monkeypatch):
         *,
         video=False,
         device="cpu",
+        threshold=0.25,
         commands=None,
         while_predicting=None,
         summary=None,
@@ -2310,6 +2487,9 @@ def run_yolo_frames(monkeypatch):
         establish=False,
         detections_in_region=None,
         background_appearances=(),
+        designations=None,
+        manual_locks=None,
+        selection_age=0.0,
     ):
         clock.now = 10.0
         records.clear()
@@ -2330,12 +2510,13 @@ def run_yolo_frames(monkeypatch):
             patch.setattr(threading.Thread, "start", lambda self: None)
             session = CameraSession(
                 0,
-                "trusted-local.pt",
-                0.25,
+                "trusted-local.pt" if designations is None else None,
+                threshold,
                 device,
                 video_path="mock.mp4" if video else None,
                 flip_vertical=flip_vertical,
                 background_appearances=background_appearances,
+                manual_detector_path="trusted-local.pt" if designations is not None else None,
             )
         if controller is not None:
             session.pan_tilt = controller
@@ -2356,10 +2537,19 @@ def run_yolo_frames(monkeypatch):
             session.metrics.capture(
                 captured, shape, **({"video_time_s": observed} if video else {})
             )
+            frame = Frame(shape, boxes)
+            if designations is not None and index in designations:
+                selection = designations[index]
+                session.requested_box = selection
+                session.selections.put(
+                    None
+                    if selection is None
+                    else ("template", selection, frame, captured - selection_age)
+                )
             index += 1
             if index == len(rows):
                 session.stop.set()
-            return captured, Frame(shape, boxes)
+            return captured, frame
 
         def predict(frame, **kwargs):
             assert kwargs["device"] == ("0" if device == "cuda" else device)
@@ -2369,6 +2559,7 @@ def run_yolo_frames(monkeypatch):
             clock.now += delay
             x, y = frame.offset
             boxes = detections_in_region(frame) if detections_in_region else frame.boxes
+            boxes = [box for box in boxes if box[4] > kwargs["conf"]]
             coords = [[b[0] - x, b[1] - y, b[2] - x, b[3] - y] for b in boxes]
 
             def tensor(values):
@@ -2392,6 +2583,8 @@ def run_yolo_frames(monkeypatch):
         def publish(channel, item):
             if index > lead_in:
                 records.append(item)
+                if manual_locks is not None:
+                    manual_locks.append(session.manual_target_lost)
                 if commands is not None:
                     commands.append(session.pan_tilt.transport.latest)
             return False
@@ -2425,6 +2618,302 @@ def run_yolo_frames(monkeypatch):
         ),
     )
     return run
+
+
+def test_drag_uses_yolo_only_for_designated_drone_and_keeps_loss_latched(
+    monkeypatch, run_yolo_frames
+):
+    import tools.camera_gui as gui
+
+    first = (10, 12, 32, 38, 0.72)
+    other = (63, 64, 87, 92, 0.97)
+    returned = (67, 16, 89, 42, 0.71)
+    empty = []
+    rows = [
+        (0, [other]),
+        (0.05, [first, other]),
+        (0.10, [first, other]),
+        (0.15, [first, other]),
+        (0.20, empty),
+        (2.6, [other]),
+        (2.65, [other]),
+        (2.70, [other]),
+        (2.75, [returned, other]),
+        (2.80, [returned, other]),
+        (2.85, [returned, other]),
+        (2.90, [returned, other]),
+        (2.95, [other]),
+        (3, [other]),
+        (3.05, [other]),
+        (3.10, [other]),
+        (3.15, [other], 0, (200, 200, 3)),
+    ]
+    seen = []
+
+    def in_region(frame):
+        seen.append(frame.boxes)
+        return frame.boxes
+
+    monkeypatch.setattr(gui, "drone_shape", lambda *_: None)
+    monkeypatch.setattr(gui, "color_signature", lambda _patch: "colors")
+    monkeypatch.setattr(gui, "verify_appearance", lambda _f, box, _s: box)
+    monkeypatch.setattr(gui, "yolo_appearance", lambda *_: "reference")
+    monkeypatch.setattr(gui, "same_yolo_appearance", lambda _f, box, _s, **_kw: box == returned)
+    locks = []
+    records, frames = run_yolo_frames(
+        rows,
+        designations={1: first[:4], 11: None, 13: other[:4]},
+        detections_in_region=in_region,
+        manual_locks=locks,
+    )
+    assert [r[2] for r in records] == [
+        None,
+        None,
+        None,
+        first,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        returned,
+        None,
+        None,
+        None,
+        None,
+        other,
+        None,
+    ]
+    assert [records[i][5] for i in (0, 11, 12, 16)] == ["지정 대기"] * 4
+    assert frames[0].get("yolo") is None and len(seen) < len(rows)
+    assert locks[3] is False and all(locks[4:13]) and locks[15] is False and locks[16]
+
+
+def test_manual_detector_uses_selected_weights_coreml_and_keeps_drag_controls(
+    monkeypatch, camera_controls, tmp_path
+):
+    from unittest.mock import Mock
+
+    import tools.camera_gui as gui
+
+    app = camera_controls
+    camera = {"id": "usb", "name": "external", "index": 0}
+    app.cameras["camera"] = camera
+    app.camera.set("camera")
+    weights = tmp_path / "drone.pt"
+    weights.touch()
+    app.model.set(str(weights))
+    app.device.set("mps")
+    start = Mock(return_value=SimpleNamespace(metrics=SessionMetrics()))
+    backgrounds = Mock(return_value=("reference",))
+    monkeypatch.setattr(gui, "coreml_ready", lambda _: True)
+    monkeypatch.setattr(gui, "CameraSession", start)
+    monkeypatch.setattr(gui, "camera_backgrounds", backgrounds)
+    monkeypatch.setitem(sys.modules, "tkinter", SimpleNamespace(messagebox=None))
+    app.model_changed()
+    app.start_selected()
+    assert start.call_args.args[:4] == (camera, None, 0.25, "coreml")
+    assert start.call_args.kwargs["manual_detector_path"] == str(weights)
+    assert start.call_args.kwargs["coreml_fallback_device"] == "mps"
+    assert start.call_args.kwargs["background_appearances"] == ("reference",)
+    assert app.clear_button.options["state"] == "normal"
+    backgrounds.assert_called_once_with(camera, str(weights), False)
+
+
+def test_designated_drone_rejects_ambiguous_reentry_and_accepts_nested_boxes():
+    import tools.camera_gui as gui
+
+    cv = pytest.importorskip("cv2")
+    np = pytest.importorskip("numpy")
+    patch = np.random.default_rng(12).integers(0, 255, (32, 32, 3), np.uint8)
+    frame = np.zeros((80, 180, 3), np.uint8)
+    a, b, c = ((x, 20, x + 32, 52, 0.8) for x in (10, 70, 120))
+    for x1, y1, x2, y2, _ in (a, b, c):
+        frame[y1:y2, x1:x2] = patch
+    yolo = gui.DesignatedDrone(frame, a[:4])
+    nested = (9, 19, 43, 53, 0.95)
+    shifted = (12, 21, 44, 53, 0.85)
+    whole, crop = (0, 0, 180, 80), (5, 5, 110, 75)
+    assert yolo.select_from_views({a: [whole], nested: [crop], c: [whole]}, a[:4], None, frame) == a
+    assert yolo.select_from_views({a: [whole], shifted: [crop]}, a[:4], None, frame) == a
+    assert yolo.select_from_views({a: [whole], shifted: [whole]}, a[:4], None, frame) is None
+    assert yolo.select_from_views({a: [whole], nested: [whole]}, a[:4], None, frame) is None
+    yolo.remember(a, frame.shape, gui.yolo_appearance(frame, a))
+    yolo.lose()
+    assert yolo.select_from_views({b: [whole], c: [whole]}, None, None, frame) is None
+    assert yolo.ambiguous
+    assert yolo.select_from_views({b: [whole]}, None, None, frame) == b
+    assert yolo.select_from_views({b: [whole], c: [crop]}, None, b[:4], frame) is None
+    assert yolo.ambiguous
+    frame[20:52, 70:102] = cv.cvtColor(patch, cv.COLOR_BGR2HSV)
+    frame[20:52, 70:102, 1:] = 0
+    assert yolo.select_from_views({b: [whole]}, None, None, frame) is None
+
+
+@pytest.mark.parametrize("return_time", [0.25, 2.5])
+def test_designated_small_drone_can_return_in_a_different_native_tile(
+    monkeypatch, run_yolo_frames, return_time
+):
+    import tools.camera_gui as gui
+
+    shape = (1080, 1920, 3)
+    first, returned = (170, 110, 196, 132, 0.75), (1670, 900, 1696, 922, 0.72)
+    rows = [(i * 0.04, [first], 0, shape) for i in range(3)]
+    rows.append((0.12, [], 0, shape))
+    rows.extend((return_time + i * 0.04, [returned], 0, shape) for i in range(30))
+
+    def in_tile(frame):
+        x, y = frame.offset
+        h, w = frame.shape[:2]
+        return [
+            b
+            for b in frame.boxes
+            if frame.shape[:2] != shape[:2] and x < b[0] < b[2] < x + w and y < b[1] < b[3] < y + h
+        ]
+
+    monkeypatch.setattr(gui, "drone_shape", lambda *_: None)
+    monkeypatch.setattr(gui, "color_signature", lambda _: "colors")
+    monkeypatch.setattr(gui, "verify_appearance", lambda _f, b, _s: b)
+    monkeypatch.setattr(gui, "yolo_appearance", lambda *_: "reference")
+    monkeypatch.setattr(gui, "same_yolo_appearance", lambda _f, b, _s: b == returned)
+    locks = []
+    records, _ = run_yolo_frames(
+        rows, designations={0: first[:4]}, detections_in_region=in_tile, manual_locks=locks
+    )
+    assert records[2][2] == first and records[-1][2] == returned
+    assert any(row[5] == "재획득" for row in records[4:]) and all(locks[3:])
+
+
+@pytest.mark.parametrize("views", ["both", "crop-shows-both", "separate", "whole-shows-both"])
+def test_lookalike_appearing_during_confirmation_blocks_reacquisition(
+    monkeypatch, run_yolo_frames, views
+):
+    import tools.camera_gui as gui
+
+    a, b = (8, 10, 32, 36, 0.70), (64, 61, 90, 87, 0.98)
+    shape = (1080, 1920, 3)
+    scenes = [[a], [a], [a], [], [b], [a, b], [a, b], [a], [a], [a]]
+
+    def in_view(frame):
+        if len(frame.boxes) != 2 or views == "both":
+            return frame.boxes
+        if frame.shape[:2] == shape[:2]:
+            return [a, b] if views == "whole-shows-both" else [b]
+        return [a] if views == "separate" else [b] if views == "whole-shows-both" else [a, b]
+
+    monkeypatch.setattr(gui, "drone_shape", lambda *_: None)
+    monkeypatch.setattr(gui, "color_signature", lambda _: "colors")
+    monkeypatch.setattr(gui, "verify_appearance", lambda _f, box, _s: box)
+    monkeypatch.setattr(gui, "yolo_appearance", lambda *_: "same")
+    monkeypatch.setattr(gui, "same_yolo_appearance", lambda *_: True)
+    locks = []
+    rows, _ = run_yolo_frames(
+        [(i * 0.04, boxes, 0, shape) for i, boxes in enumerate(scenes)],
+        designations={0: a[:4]},
+        detections_in_region=in_view,
+        manual_locks=locks,
+    )
+    assert [row[2] for row in rows] == [None, None, a, None, None, None, None, None, None, a]
+    assert all(locks[3:])
+
+
+@pytest.mark.parametrize("lead_frames", [1, 4], ids=["confirming", "already-tracking"])
+@pytest.mark.parametrize(
+    ("whole_view", "crop_view"),
+    [
+        ("both", "lookalike"),
+        ("original", "lookalike"),
+        ("both", "middle"),
+        ("middle", "both"),
+        ("close pair", "middle"),
+        ("middle", "close pair"),
+        ("original", "middle"),
+        ("nested pair", "middle"),
+        ("repeat", "empty"),
+        ("empty", "repeat"),
+    ],
+)
+def test_crossing_small_drones_hold_manual_motor_until_redrawn(
+    monkeypatch, run_yolo_frames, whole_view, crop_view, lead_frames
+):
+    import tools.camera_gui as gui
+
+    shape = (1080, 1920, 3)
+    first = (300, 300, 340, 340, 0.82)
+    original = (300, 291, 340, 331, 0.78)
+    lookalike = (300, 309, 340, 349, 0.93)
+    crossing, redraw = lead_frames, lead_frames + 5
+    scenes = [[first]] * lead_frames + [[original, lookalike]] + [[original]] * 9
+    candidates = {
+        "original": [original],
+        "lookalike": [lookalike],
+        "both": [original, lookalike],
+        "middle": [first],
+        "close pair": [original, first],
+        "nested pair": [first, (299, 299, 341, 341, 0.90)],
+        "repeat": [first, first],
+        "empty": [],
+    }
+
+    def in_view(frame):
+        if len(frame.boxes) != 2:
+            return frame.boxes
+        return candidates[whole_view if frame.shape[:2] == shape[:2] else crop_view]
+
+    monkeypatch.setattr(gui, "drone_shape", lambda *_: None)
+    monkeypatch.setattr(gui, "color_signature", lambda _: "matching colors")
+    monkeypatch.setattr(gui, "verify_appearance", lambda _f, box, _s: box)
+    monkeypatch.setattr(gui, "yolo_appearance", lambda *_: "same")
+    monkeypatch.setattr(gui, "same_yolo_appearance", lambda *_: True)
+    controller = gui.PanTiltController.simulated()
+    controller.track_pan = False
+    commands, locks = [], []
+    rows, _ = run_yolo_frames(
+        [(i * 0.04, boxes, 0, shape) for i, boxes in enumerate(scenes)],
+        designations={0: first[:4], redraw: original[:4]},
+        detections_in_region=in_view,
+        controller=controller,
+        commands=commands,
+        manual_locks=locks,
+    )
+    before = commands[crossing - 1]
+    assert before.state == ("TRACK" if lead_frames == 4 else "HOLD")
+    assert rows[crossing][2] is None and all(locks[crossing:redraw])
+    assert rows[redraw - 2][2] == rows[redraw - 1][2] == original
+    assert all(
+        cmd.state == "HOLD" and cmd.tilt_deg == before.tilt_deg for cmd in commands[crossing:redraw]
+    )
+    assert rows[redraw + 3][2] == original
+    assert not locks[redraw + 3] and commands[redraw + 3].state == "TRACK"
+
+
+def test_designated_yolo_discards_expired_drag_and_inflight_clear(monkeypatch, run_yolo_frames):
+    import tools.camera_gui as gui
+
+    box = (10, 12, 32, 38, 0.82)
+    rows = [(i / 20, [box]) for i in range(5)]
+    records, _ = run_yolo_frames(
+        rows,
+        designations={0: box[:4]},
+        selection_age=0.6,
+        detections_in_region=lambda _: pytest.fail("Expired drag ran inference"),
+    )
+    assert all(record[5] == "지정 대기" for record in records)
+
+    def clear(session, _clock):
+        assert session.model_path is None and session.pan_tilt is None
+        assert session.metrics.settings["mode"] == "manual"
+        session.requested_box = None
+        session.manual_target_lost = True
+        session.selections.put(None)
+
+    monkeypatch.setattr(gui, "drone_shape", lambda *_: None)
+    monkeypatch.setattr(gui, "color_signature", lambda _: "colors")
+    monkeypatch.setattr(gui, "verify_appearance", lambda _f, b, _s: b)
+    records, _ = run_yolo_frames(rows, designations={0: box[:4]}, while_predicting=clear)
+    assert all(record[2] is None for record in records)
+    assert all(record[5] == "지정 대기" for record in records[2:])
 
 
 def test_yolo_does_not_anchor_a_one_frame_startup_detection(run_yolo_frames):
@@ -3314,10 +3803,27 @@ def test_yolo_geometry_change_discards_partial_confirmation(run_yolo_frames):
     assert records[2][5] == records[3][5] == "재획득 확인 중 (1/3)"
 
 
+def test_coreml_default_follows_prepared_model_until_user_changes_it(monkeypatch, camera_controls):
+    monkeypatch.setattr("tools.camera_gui.coreml_ready", lambda path: path == "prepared.pt")
+    app = camera_controls
+
+    app.model.set("prepared.pt")
+    app.update_coreml_default()
+    assert app.use_coreml.get()
+    app.model.set("unprepared.pt")
+    app.update_coreml_default()
+    assert not app.use_coreml.get()
+
+    app.keep_coreml_selection()
+    app.model.set("prepared.pt")
+    app.update_coreml_default()
+    assert not app.use_coreml.get()
+
+
 @pytest.mark.parametrize("flip_file", [False, True])
-@pytest.mark.parametrize("use_coreml", [False, True])
+@pytest.mark.parametrize(("use_coreml", "explicit"), [(False, False), (True, True), (True, False)])
 def test_video_test_starts_without_camera_and_cannot_collect_training_frames(
-    monkeypatch, camera_controls, tmp_path, flip_file, use_coreml
+    monkeypatch, camera_controls, tmp_path, flip_file, use_coreml, explicit
 ):
     import tools.camera_gui as gui
 
@@ -3328,6 +3834,9 @@ def test_video_test_starts_without_camera_and_cannot_collect_training_frames(
     app.model.set(str(model))
     app.device.set("mps")
     app.use_coreml.set(use_coreml)
+    if explicit:
+        app.keep_coreml_selection()
+    monkeypatch.setattr(gui, "coreml_ready", lambda _model: use_coreml)
     app.flip_vertical.set(True)
     app.video_flip_vertical.set(flip_file)
     dialogs = SimpleNamespace(
@@ -3358,8 +3867,11 @@ def test_video_test_starts_without_camera_and_cannot_collect_training_frames(
             {
                 "capture_fps": 60,
                 "video_path": video.resolve(),
+                "manual_detector_path": None,
+                "recording_parent": None,
                 "flip_vertical": flip_file,
                 "background_appearances": (),
+                "coreml_fallback_device": "mps" if use_coreml and not explicit else None,
             },
         )
     ]

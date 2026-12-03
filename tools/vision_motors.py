@@ -5,11 +5,16 @@ import secrets
 import threading
 import time
 from dataclasses import dataclass
+from decimal import Decimal
 from queue import Empty, Full, Queue
 
 from tools.pan_tilt import AxisConfig, PanTiltCommand, PanTiltController
 
 MIN_TICKS, MAX_TICKS = 80, 330
+DEFAULT_PAN_TICKS_PER_SECOND = 10
+LEGACY_MAX_TICKS_PER_SECOND = 20
+MAX_AUTO_TICKS_PER_SECOND = 100
+MAX_TILT_TEST_TICKS_PER_SECOND = 2
 MANUAL_DISPLAY_MAX_AGE = 0.5
 STEP_SETTLE_DELAY = 0.1
 
@@ -27,6 +32,7 @@ class MotorProfile:
     tilt_only: bool = False
     manual_tilt: bool = False
     pan_image_reversed: bool = False
+    pan_rate: float = DEFAULT_PAN_TICKS_PER_SECOND
 
     def __post_init__(self):
         if type(self.pan_image_reversed) is not bool:
@@ -37,15 +43,27 @@ class MotorProfile:
             or not MIN_TICKS <= self.tilt_min < self.tilt_max <= MAX_TICKS
             or type(self.tilt_direction) is not int
             or self.tilt_direction not in (-1, 1)
-            or type(self.tilt_rate) not in (int, float)
-            or not math.isfinite(self.tilt_rate)
-            or not 0 < self.tilt_rate <= 10
         ):
-            raise ValueError("1번 범위는 80~330틱 안, 시험 속도는 0 초과 10틱/초 이하입니다.")
-        if self.tilt_only and self.tilt_rate > 2:
+            raise ValueError("1번 하한·상한은 80~330틱 안이어야 하며 방향을 선택해야 합니다.")
+        if not all(
+            type(rate) in (int, float) and 0 < rate <= MAX_AUTO_TICKS_PER_SECOND
+            for rate in (self.pan_rate, self.tilt_rate)
+        ):
+            raise ValueError(f"0·1번 속도는 0 초과 {MAX_AUTO_TICKS_PER_SECOND}틱/초 이하입니다.")
+        if self.tilt_only and self.tilt_rate > MAX_TILT_TEST_TICKS_PER_SECOND:
             raise ValueError("1번 상하 자동은 최대 2틱/초입니다.")
-        if self.manual_tilt and (self.tilt_only or self.tilt_rate > 2):
+        if self.manual_tilt and (self.tilt_only or self.tilt_rate > MAX_TILT_TEST_TICKS_PER_SECOND):
             raise ValueError("키보드 시험은 자동 조작과 함께 선택할 수 없으며 최대 2틱/초입니다.")
+        if self.requires_rate_protocol and min(self.pan_rate, self.tilt_rate) < 0.001:
+            raise ValueError("20틱/초를 넘는 축이 있으면 각 축 속도는 최소 0.001틱/초입니다.")
+
+    @property
+    def requires_rate_protocol(self):
+        return (
+            not self.tilt_only
+            and not self.manual_tilt
+            and max(self.pan_rate, self.tilt_rate) > LEGACY_MAX_TICKS_PER_SECOND
+        )
 
     def validate_ticks(self, ticks):
         if (
@@ -58,15 +76,17 @@ class MotorProfile:
 
     def controller(self, ticks, *, on_delay_hold=None, flip_vertical=False):
         self.validate_ticks(ticks)
+        pan_rate = self.pan_rate * 0.72
+        tilt_rate = self.tilt_rate * 0.72
         controller = PanTiltController(
-            AxisConfig(0, 90, 180, -1 if self.pan_image_reversed else 1, 7.2, 7.2),
+            AxisConfig(0, 90, 180, -1 if self.pan_image_reversed else 1, pan_rate, pan_rate),
             AxisConfig(
                 nominal_angle(self.tilt_max),
                 nominal_angle((self.tilt_min + self.tilt_max) / 2),
                 nominal_angle(self.tilt_min),
                 -self.tilt_direction if flip_vertical else self.tilt_direction,
-                self.tilt_rate * 0.72,
-                self.tilt_rate * 0.72,
+                tilt_rate,
+                tilt_rate,
             ),
             clock=time.monotonic,
             on_delay_hold=on_delay_hold,
@@ -112,8 +132,19 @@ class TicksLink:
         self.token, self.sequence = secrets.token_hex(4).upper(), 0
         self.buffer = bytearray()
         self.connected = self.armed = self.faulted = False
+        self.version = (
+            "1"
+            if profile.tilt_only
+            or profile.manual_tilt
+            or min(profile.pan_rate, profile.tilt_rate) < 0.001
+            else "2"
+        )
         self.ticks = None
         self._fixed_pan = None
+
+    @property
+    def profile_name(self):
+        return f"VISION_TICKS{self.version}"
 
     def _write(self, line, *, dispatch=None):
         data = (line + "\n").encode("ascii")
@@ -152,17 +183,28 @@ class TicksLink:
     def connect(self):
         # The worker has already waited for the Uno reset with servo V+ confirmed OFF.
         self.port.reset_input_buffer()
-        self._write(f"HELLO,1,{self.token}")
+        self._write(f"HELLO,{self.version},{self.token}")
         deadline = self.clock() + 1
         reply = self._line(deadline)
+        if self.version == "2" and reply == ["ERR", self.token, "0", "UNSUPPORTED_VERSION"]:
+            if self.profile.requires_rate_protocol:
+                raise RuntimeError(
+                    "20틱/초를 넘는 속도에는 100틱/초를 지원하는 통합 펌웨어가 필요합니다."
+                )
+            self.version = "1"
+            self._write(f"HELLO,1,{self.token}")
+            reply = self._line(deadline)
         if (
             len(reply) != 7
-            or reply[:3] != ["READY", "1", self.token]
+            or reply[:3] != ["READY", self.version, self.token]
             or reply[3] not in {"DISARMED", "LOCKED"}
-            or reply[4] != "VISION_TICKS1"
+            or reply[4] != self.profile_name
         ):
             raise RuntimeError("전용 통합 펌웨어/잔류 PWM 확인 실패: 구동하지 않습니다.")
-        if self._line(deadline) != ["LIMITS", "VISION_TICKS1", "80", "330"]:
+        limits = ["LIMITS", self.profile_name, str(MIN_TICKS), str(MAX_TICKS)]
+        if self.version == "2":
+            limits.append(str(MAX_AUTO_TICKS_PER_SECOND))
+        if self._line(deadline) != limits:
             raise RuntimeError("모터 범위 계약 불일치")
         if reply[3] == "LOCKED":
             self.sequence += 1
@@ -217,6 +259,11 @@ class TicksLink:
             raise RuntimeError("모터 FAULT: 이동 명령이 잠겼습니다.")
         if command == "ARM" and self.armed:
             raise RuntimeError("이미 구동 허가 상태입니다.")
+        if command == "ARM" and self.version == "2":
+            values = tuple(
+                int(Decimal(str(rate)) * 1000)
+                for rate in (self.profile.pan_rate, self.profile.tilt_rate)
+            )
         if command in {"SET_TICKS", "HOLD"} and not self.armed:
             raise RuntimeError("운영자의 구동 허가가 필요합니다.")
         if command == "SET_TICKS":
@@ -516,7 +563,16 @@ class MotorWorker:
                     else:
                         self._jog_confirmed = retained
                     self.controller, self.session, self.state = controller, source, "ARMED"
-                    source.metrics.settings["motor_profile"] = "VISION_TICKS1"
+                    with source.metrics.lock:
+                        source.metrics.settings.update(
+                            motor_profile=link.profile_name,
+                            motor_requested_ticks_per_s={
+                                "pan": None
+                                if self.profile.tilt_only or self.profile.manual_tilt
+                                else self.profile.pan_rate,
+                                "tilt": self.profile.tilt_rate,
+                            },
+                        )
                 if self.session is not None:
                     if self.session.stop.is_set() or self.stopping.is_set():
                         break

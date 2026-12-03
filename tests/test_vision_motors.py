@@ -27,7 +27,8 @@ class Port:
     def __init__(self, ticks=(208, 205)):
         self.ticks, self.rx, self.writes = ticks, bytearray(), []
         self.closed, self.drop, self.bad = False, None, None
-        self.magic = "VISION_TICKS1"
+        self.magic = None
+        self.legacy = False
         self.state = "DISARMED"
         self.diagnostic = "1,32,4,121,0,208,0,205"
         self.diagnostic_error = None
@@ -40,11 +41,14 @@ class Port:
         self.writes.append(fields)
         command, token = fields[:2]
         if command == "HELLO":
-            token = fields[2]
+            _, version, token = fields
+            magic = self.magic or f"VISION_TICKS{version}"
             response = (
-                f"READY,1,{token},{self.state},{self.magic},{self.ticks[0]},{self.ticks[1]}\n"
-                f"LIMITS,{self.magic},80,330"
+                f"READY,{version},{token},{self.state},{magic},{self.ticks[0]},{self.ticks[1]}\n"
+                f"LIMITS,{magic},80,330" + (",100" if version == "2" else "")
             )
+            if self.legacy and version == "2":
+                response = f"ERR,{token},0,UNSUPPORTED_VERSION"
         elif command == "DIAG":
             response = (
                 f"ERR,{token},{fields[2]},{self.diagnostic_error}"
@@ -111,15 +115,62 @@ def connected(ticks=(208, 205), profile=None):
         {"tilt_direction": 0},
         {"tilt_direction": True},
         {"tilt_rate": 0},
-        {"tilt_rate": 11},
+        {"tilt_rate": 100.1},
         {"tilt_rate": float("nan")},
         {"tilt_rate": True},
         {"pan_image_reversed": 1},
+        {"pan_rate": 0},
+        {"pan_rate": 100.1},
+        {"pan_rate": 21, "tilt_rate": 0.0001},
+        {"pan_rate": float("inf")},
+        {"pan_rate": True},
     ],
 )
 def test_invalid_camera_axis_adjustments_are_rejected(kwargs):
     with pytest.raises(ValueError):
         MotorProfile(**kwargs)
+
+
+@pytest.mark.parametrize("rates", [(100, 5), (10, 20.1)])
+def test_faster_profile_refuses_legacy_firmware_before_arm(rates):
+    clock, port = Clock(), Port()
+    profile = MotorProfile(pan_rate=rates[0], tilt_rate=rates[1])
+    link = TicksLink(port, profile, clock=clock, sleep=clock.sleep)
+    port.legacy = True
+    with pytest.raises(RuntimeError, match="100틱/초를 지원하는 통합 펌웨어"):
+        link.connect()
+    link.close()
+    assert port.writes == [["HELLO", "2", link.token]] and port.closed
+
+
+def test_old_board_accepts_existing_two_axis_settings_without_arming_on_connect():
+    clock, port = Clock(), Port()
+    port.legacy = True
+    link = TicksLink(port, MotorProfile(pan_rate=20, tilt_rate=0.5), clock=clock, sleep=clock.sleep)
+    link.connect()
+    assert port.writes == [["HELLO", "2", link.token], ["HELLO", "1", link.token]]
+    assert link.profile_name == "VISION_TICKS1" and not link.armed
+    link.request("ARM")
+    assert port.writes[-1] == ["ARM", link.token, "1"]
+    link.close()
+
+
+@pytest.mark.parametrize("tilt_rate", [1.001, 1.0019])
+def test_wire_rate_preserves_full_thousandths_and_truncates_smaller_digits(tilt_rate):
+    link, port, _ = connected(profile=MotorProfile(pan_rate=100, tilt_rate=tilt_rate))
+    link.request("ARM")
+    assert port.writes[-1] == ["ARM", link.token, "1", "100000", "1001"]
+
+
+def test_faster_profile_requires_matching_rate_capability():
+    clock, port = Clock(), Port()
+    link = TicksLink(port, MotorProfile(pan_rate=100), clock=clock, sleep=clock.sleep)
+    port.bad = (
+        f"READY,2,{link.token},DISARMED,VISION_TICKS2,208,205\nLIMITS,VISION_TICKS2,80,330,20"
+    )
+    with pytest.raises(RuntimeError, match="범위 계약 불일치"):
+        link.connect()
+    assert not link.connected and not link.armed
 
 
 @pytest.mark.parametrize("ticks", [(80, 330), (330, 80), (208, 205)])
@@ -146,6 +197,29 @@ def test_only_camera_axis_adjustment_changes_and_installed_sign_is_correct():
     assert command.tilt_deg < baseline.transport.latest.tilt_deg
     assert command.pan_deg == baseline.transport.latest.pan_deg
     assert MotorProfile(100, 300, 1, 2).command_ticks(command)[1] >= 205
+
+
+def test_two_axis_rates_adjust_only_the_selected_axis(monkeypatch):
+    clock = Clock()
+    monkeypatch.setattr(time, "monotonic", clock)
+    profiles = (
+        MotorProfile(),
+        MotorProfile(pan_rate=3.5),
+        MotorProfile(tilt_rate=1.5),
+        MotorProfile(pan_rate=100, tilt_rate=100),
+    )
+    controllers = [profile.controller((208, 205), flip_vertical=True) for profile in profiles]
+    for _ in range(12):
+        clock.sleep(0.04)
+        for controller in controllers:
+            controller.update(clock(), (100, 100), (68, 68, 82, 82))
+
+    baseline, slow_pan, slow_tilt, fastest = (controller.snapshot() for controller in controllers)
+    assert nominal_angle(208) < slow_pan.pan_deg < baseline.pan_deg
+    assert slow_pan.tilt_deg == baseline.tilt_deg
+    assert baseline.tilt_deg < slow_tilt.tilt_deg < nominal_angle(205)
+    assert slow_tilt.pan_deg == baseline.pan_deg
+    assert fastest.pan_deg > baseline.pan_deg and fastest.tilt_deg < baseline.tilt_deg
 
 
 @pytest.mark.parametrize(
@@ -602,6 +676,7 @@ def source(*, video=None, model="local.pt", processed=1, displayed=1):
         stop=threading.Event(),
         serial_write_lock=threading.Lock(),
         metrics=SimpleNamespace(
+            lock=threading.Lock(),
             snapshot=lambda: {"counts": {"process": processed}},
             delay_hold=lambda: None,
             settings={},
@@ -712,6 +787,7 @@ def test_manual_worker_jogs_only_tilt_one_tick_at_a_time(monkeypatch, stale, aut
     worker.stopping.wait = wait
     worker._run()
     assert worker.state == ("FAULT" if stale else "CLOSED") and port.closed
+    assert session.metrics.settings["motor_requested_ticks_per_s"] == {"pan": None, "tilt": 2}
     assert [w[3:] for w in port.writes if w[0] == "SET_TICKS"] == [
         ["247", "201"],
         ["247", "200"],
@@ -951,7 +1027,8 @@ def test_worker_connection_arm_stop_and_fault_are_separate(mode, monkeypatch):
         lambda port, profile: TicksLink(port, profile, clock=clock, sleep=clock.sleep),
     )
     port, session = Port(), source()
-    worker = MotorWorker("fake", MotorProfile(), serial_factory=lambda _: port)
+    profile = MotorProfile(pan_rate=7.5, tilt_rate=4)
+    worker = MotorWorker("fake", profile, serial_factory=lambda _: port)
 
     class Signal:
         stopped = False
@@ -1007,6 +1084,8 @@ def test_worker_connection_arm_stop_and_fault_are_separate(mode, monkeypatch):
     commands = [w[0] for w in port.writes]
     assert port.closed and commands[-1] == "DISARM"
     assert "SET_TICKS" not in commands
+    rates = session.metrics.settings.get("motor_requested_ticks_per_s")
+    assert rates == ({"pan": 7.5, "tilt": 4} if "ARM" in commands else None)
     if mode == "connect_only":
         assert commands == ["HELLO", "DISARM"]
     elif mode == "stop_before_arm":

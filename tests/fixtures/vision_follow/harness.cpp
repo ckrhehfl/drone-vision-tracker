@@ -1,10 +1,10 @@
 #include "Wire.h"
 #include <iostream>
 #include <cstring>
-unsigned long fakeTime = 0, readDelay = 0;
+unsigned long fakeTime = 0, readDelay = 0, writeDelay = 0;
 bool online = true, timeoutFlag = false;
 byte registers_[256] = {}, dirty[2] = {};
-int pwmWrites = 0, failByte = -1;
+int pwmWrites = 0, failByte = -1, maxVisibleStep = 1;
 uint16_t visible[2] = {208, 205};
 SerialMock Serial;
 WireMock Wire;
@@ -30,6 +30,7 @@ void tick(unsigned ms) {
 int main(int argc, char **argv) {
   assert(argc == 2); initialize(); const std::string mode = argv[1];
   if (mode == "protocol") {
+    maxVisibleStep = 2;
     setup(); std::string line;
     while (std::getline(std::cin, line)) {
       if (line.rfind("@TICK,", 0) == 0) tick(std::stoul(line.substr(6)));
@@ -41,6 +42,51 @@ int main(int argc, char **argv) {
       for (unsigned char c : Serial.output) std::cout << digits[c >> 4] << digits[c & 15];
       Serial.output.clear(); std::cout << std::endl;
     }
+    return 0;
+  }
+  if (mode.rfind("rate-", 0) == 0) {
+    maxVisibleStep = 2;
+    initialize(254, 256);
+    fakeTime = UINT32_MAX / 1000 - 7;  // The first step crosses micros() rollover.
+    setup(); send("HELLO,2,ABCDEF12");
+    assert(ready && !armed && pwmWrites == 0);
+    if (mode == "rate-invalid") {
+      int seq = 0;
+      for (const auto *suffix : {"", ",100000", ",0,100000", ",100000,100001",
+                                 ",100001,1", ",99999,1.5", ",4294967296,1"}) {
+        send("ARM,ABCDEF12," + std::to_string(++seq) + suffix);
+        assert(!armed && registers_[1] == 4 && pwmWrites == 0);
+        assert(previousReply == std::string("ERR,ABCDEF12,") + std::to_string(seq) +
+               (seq <= 2 ? ",BAD_FORMAT" : ",BAD_RATE"));
+      }
+      return 0;
+    }
+    send("ARM,ABCDEF12,1,100000,100000");
+    assert(armed && registers_[1] == 12 && pwmWrites == 0);
+    send("SET_TICKS,ABCDEF12,2,330,80");
+    if (mode == "rate-slow-check") {
+      readDelay = 80; tick(20);
+      assert(visible[0] == 256 && visible[1] == 254); loop(); tick(19);
+      assert(pwmWrites == 2); tick(1); assert(pwmWrites == 4);
+    } else if (mode == "rate-slow-write") {
+      writeDelay = 15; tick(20);
+      assert(visible[0] == 256 && visible[1] == 254); tick(5); tick(14);
+      assert(pwmWrites == 2); tick(1); assert(pwmWrites == 4);
+    } else if (mode == "rate-watchdog") {
+      tick(400); send("SET_TICKS,ABCDEF12,2,330,80"); send("PING,ABCDEF12,3");
+      tick(100); assert(!armed && registers_[1] == 4);
+      int writes = pwmWrites; tick(500); assert(pwmWrites == writes);
+    } else if (mode == "rate-legacy") {
+      tick(20); send("HELLO,1,12345678");
+      assert(!armed && registers_[1] == 4); maxVisibleStep = 1;
+      send("ARM,12345678,1"); send("SET_TICKS,12345678,2,330,80");
+      tick(49); assert(pwmWrites == 2); tick(1);
+      assert(visible[0] == 257 && visible[1] == 253);
+    } else if (mode.rfind("rate-fail", 0) == 0) {
+      failByte = std::stoi(mode.substr(9)); tick(20);
+      assert(!armed && !ready && registers_[1] == 12);
+      assert(visible[0] == (failByte == 4 ? 256 : 254) && visible[1] == 256);
+    } else assert(false);
     return 0;
   }
   if (mode.rfind("diag-", 0) == 0 && mode != "diag-armed") {

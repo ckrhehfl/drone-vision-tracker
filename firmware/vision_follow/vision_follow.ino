@@ -8,10 +8,13 @@
 #endif
 const byte ADDRESS = 0x40;
 const int MIN_TICKS = 80, MAX_TICKS = 330;
-const unsigned long WATCHDOG_MS = 500, STEP_MS = 50, WRITE_MARGIN_MS = 60;
+const unsigned long WATCHDOG_MS = 500, WRITE_MARGIN_MS = 60;
+const uint32_t LEGACY_STEP_US = 50000, MAX_RATE_MILLI = 100000;
 int outputTicks[2] = {-1, -1}, targetTicks[2] = {-1, -1};
-unsigned long lastMotion = 0, lastStep[2] = {0, 0};
-bool ready = false, armed = false, ackMode = false;
+unsigned long lastMotion = 0;
+uint32_t stepIntervalUs[2], lastCheckUs[2], lastWriteUs[2];
+byte stepTicks[2];
+bool ready = false, armed = false, ackMode = false, rateProtocol = false;
 char session[9] = "", previousRequest[97] = "", previousReply[112] = "";
 uint32_t previousSequence = 0;
 
@@ -54,20 +57,26 @@ void disarm() {
   }
 }
 void expire() { if (armed && millis() - lastMotion >= WATCHDOG_MS) disarm(); }
-bool output(byte channel, int ticks) {
+void output(byte channel, int ticks) {
+  uint32_t checkStarted = micros();
   if (ticks < MIN_TICKS || ticks > MAX_TICKS || !configured(0x0C) || !outputsMatch()) {
-    fault(); return false;
+    fault(); return;
   }
   if (!armed || millis() - lastMotion >= WATCHDOG_MS - WRITE_MARGIN_MS) {
-    disarm(); return false;
+    disarm(); return;
   }
+  // A slow preflight must not let the next PWM command follow this one too closely.
+  uint32_t issued = micros();
+  if (rateProtocol && uint32_t(issued - lastWriteUs[channel]) < stepIntervalUs[channel]) return;
   // OCH=1 latches after all four PWM registers: NXP PCA9685 section 7.3.2, note 3.
   Wire.beginTransmission(ADDRESS); Wire.write((byte)(6 + channel * 4));
   Wire.write((byte)0); Wire.write((byte)0); Wire.write((byte)ticks); Wire.write((byte)(ticks >> 8));
-  if (Wire.endTransmission() != 0 || Wire.getWireTimeoutFlag()) { fault(); return false; }
+  if (Wire.endTransmission() != 0 || Wire.getWireTimeoutFlag()) { fault(); return; }
+  lastWriteUs[channel] = micros();
   outputTicks[channel] = ticks;
-  if (!outputsMatch()) { fault(); return false; }
-  lastStep[channel] = millis(); return true;
+  if (!outputsMatch()) { fault(); return; }
+  // Start the next register check early enough to cover its time on the bus.
+  lastCheckUs[channel] = rateProtocol ? lastWriteUs[channel] - (issued - checkStarted) : micros();
 }
 bool token(const char *s) {
   if (strlen(s) != 8) return false;
@@ -128,14 +137,18 @@ void handle(char *line) {
   }
   if (count == 3 && !strcmp(fields[0], "HELLO") && token(fields[2])) {
     disarm();
-    if (strcmp(fields[1], "1")) { response("ERR", fields[2], 0, "UNSUPPORTED_VERSION", false); return; }
+    if (strcmp(fields[1], "1") && strcmp(fields[1], "2")) {
+      response("ERR", fields[2], 0, "UNSUPPORTED_VERSION", false); return;
+    }
+    rateProtocol = !strcmp(fields[1], "2");
     if (ready && (!configured(4) || !outputsMatch())) fault();
     if (strcmp(session, fields[2])) { strcpy(session, fields[2]); previousSequence = 0; }
     previousRequest[0] = previousReply[0] = 0;
-    Serial.print(F("READY,1,")); Serial.print(session);
-    Serial.print(ready ? F(",DISARMED,VISION_TICKS1,") : F(",LOCKED,VISION_TICKS1,"));
+    Serial.print(F("READY,")); Serial.print(fields[1]); Serial.print(','); Serial.print(session);
+    Serial.print(ready ? F(",DISARMED,") : F(",LOCKED,"));
+    Serial.print(rateProtocol ? F("VISION_TICKS2,") : F("VISION_TICKS1,"));
     Serial.print(outputTicks[0]); Serial.print(','); Serial.println(outputTicks[1]);
-    Serial.println(F("LIMITS,VISION_TICKS1,80,330")); return;
+    Serial.println(rateProtocol ? F("LIMITS,VISION_TICKS2,80,330,100") : F("LIMITS,VISION_TICKS1,80,330")); return;
   }
   uint32_t seq;
   if (count < 3 || !token(fields[1]) || !number(fields[2], seq) || !seq) {
@@ -163,14 +176,27 @@ void handle(char *line) {
   if (count == 3 && !strcmp(fields[0], "PING")) {
     response("ACK", session, seq, armed ? "ARMED" : "DISARMED", true); return;
   }
-  if (count == 3 && !strcmp(fields[0], "ARM")) {
+  if (!strcmp(fields[0], "ARM")) {
     if (armed) { disarm(); response("ERR", session, seq, "ALREADY_ARMED", true); return; }
+    if (count != (rateProtocol ? 5 : 3)) { response("ERR", session, seq, "BAD_FORMAT", true); return; }
+    uint32_t rates[2];
+    if (rateProtocol && (!number(fields[3], rates[0]) || !number(fields[4], rates[1]) ||
+        !rates[0] || rates[0] > MAX_RATE_MILLI || !rates[1] || rates[1] > MAX_RATE_MILLI)) {
+      response("ERR", session, seq, "BAD_RATE", true); return;
+    }
+    for (byte ch = 0; ch < 2; ++ch) {
+      // Above 50 ticks/s one 50 Hz PWM frame can carry a two-tick step.
+      stepTicks[ch] = rateProtocol && rates[ch] > 50000 ? 2 : 1;
+      stepIntervalUs[ch] = rateProtocol
+        ? (1000000000UL * stepTicks[ch] + rates[ch] - 1) / rates[ch] : LEGACY_STEP_US;
+    }
     // Keep the OCH marker on a failed transition, so reboot cannot silently adopt uncertainty.
     ackMode = true;
     if (!writeReg(1, 0x0C) || !configured(0x0C)) {
       fault(); response("ERR", session, seq, "INTERNAL_FAULT", true); return;
     }
-    armed = true; hold(); lastMotion = millis(); lastStep[0] = lastStep[1] = lastMotion;
+    armed = true; hold(); lastMotion = millis();
+    lastCheckUs[0] = lastCheckUs[1] = lastWriteUs[0] = lastWriteUs[1] = micros();
     response("ACK", session, seq, "ARMED", true); return;
   }
   if (!armed) { response("ERR", session, seq, "NOT_ARMED", true); return; }
@@ -204,7 +230,12 @@ void loop() {
   }
   for (byte ch = 0; ch < 2; ++ch) {
     expire();
-    if (armed && targetTicks[ch] != outputTicks[ch] && millis() - lastStep[ch] >= STEP_MS)
-      output(ch, outputTicks[ch] + (targetTicks[ch] > outputTicks[ch] ? 1 : -1));
+    if (!armed || targetTicks[ch] == outputTicks[ch]) continue;
+    uint32_t now = micros();
+    if (uint32_t(now - lastCheckUs[ch]) < stepIntervalUs[ch]) continue;
+    int delta = targetTicks[ch] - outputTicks[ch], step = stepTicks[ch];
+    if (delta > step) delta = step;
+    if (delta < -step) delta = -step;
+    output(ch, outputTicks[ch] + delta);
   }
 }

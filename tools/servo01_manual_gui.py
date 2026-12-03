@@ -1,10 +1,8 @@
 """Manual controls for the two-channel servo01_manual_safe sketch."""
 
 import json
-import os
-import tempfile
-from pathlib import Path
 
+from tools.local_preferences import LOCAL_CONFIG, write_preference
 from tools.servo0_manual_gui import (
     HOLD_INTERVAL,
     LEFT_TICKS,
@@ -19,7 +17,7 @@ TILT_MIN_TICKS = 80
 TILT_MAX_TICKS = 330
 PAN_CENTER_TICKS = (RIGHT_TICKS + LEFT_TICKS) // 2
 TILT_CENTER_TICKS = (TILT_MIN_TICKS + TILT_MAX_TICKS) // 2
-HOME_PREFERENCE = Path(__file__).resolve().parents[1] / "config/local/servo01-auto-home.json"
+HOME_PREFERENCE = LOCAL_CONFIG / "servo01-auto-home.json"
 
 
 def load_auto_home(path=HOME_PREFERENCE):
@@ -31,19 +29,7 @@ def load_auto_home(path=HOME_PREFERENCE):
 
 
 def save_auto_home(enabled, path=HOME_PREFERENCE):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="w", encoding="utf-8", dir=path.parent, delete=False
-        ) as file:
-            temporary = Path(file.name)
-            json.dump({"auto_home": enabled}, file)
-            file.write("\n")
-        os.replace(temporary, path)
-    finally:
-        if temporary is not None:
-            temporary.unlink(missing_ok=True)
+    write_preference(path, {"auto_home": enabled})
 
 
 class Servo01Link(Servo0Link):
@@ -56,12 +42,29 @@ class Servo01Link(Servo0Link):
         self.pending_channel = None
         self.initialized = [False, False]
         self.channel_ticks = [None, None]
+        self.bounds = None
 
     def valid_current_ticks(self, ticks):
         channel = self.pending_channel if self.pending == "CHANNEL" else self.channel
-        if channel == 1:
-            return TILT_MIN_TICKS <= ticks <= TILT_MAX_TICKS
-        return RIGHT_TICKS <= ticks <= LEFT_TICKS
+        return self.in_range(channel, ticks)
+
+    def in_range(self, channel, ticks):
+        return (
+            self.bounds is not None and self.bounds[channel][0] <= ticks <= self.bounds[channel][1]
+        )
+
+    def home_in_range(self):
+        return self.in_range(0, PAN_CENTER_TICKS) and self.in_range(1, TILT_CENTER_TICKS)
+
+    def initialize(self, angle):
+        if self.channel != 0 or not self.in_range(0, angle_to_ticks(angle)):
+            raise ValueError("0번 초기 출력이 확인된 범위를 벗어났습니다.")
+        return super().initialize(angle)
+
+    def move_to(self, angle):
+        if self.channel != 0 or not self.in_range(0, angle_to_ticks(angle)):
+            raise ValueError("0번 목표가 확인된 범위를 벗어났습니다.")
+        return super().move_to(angle)
 
     def select(self, channel):
         if channel not in (0, 1):
@@ -75,8 +78,8 @@ class Servo01Link(Servo0Link):
     def initialize_tilt(self, ticks):
         if self.channel != 1 or self.ticks is not None or self.armed:
             raise ValueError("1번 모터를 잠금 상태에서 초기화하세요.")
-        if not isinstance(ticks, int) or not TILT_MIN_TICKS <= ticks <= TILT_MAX_TICKS:
-            raise ValueError(f"1번 초기 출력은 {TILT_MIN_TICKS}~{TILT_MAX_TICKS}틱이어야 합니다.")
+        if not isinstance(ticks, int) or not self.in_range(1, ticks):
+            raise ValueError("1번 초기 출력이 확인된 범위를 벗어났습니다.")
         return self.send("INIT", "INITIALIZED", ticks, ticks)
 
     def pair(self, pan, tilt):
@@ -90,6 +93,8 @@ class Servo01Link(Servo0Link):
     def home(self):
         if self.sketch != "SERVO01_HOME" or not self.armed or not all(self.initialized):
             raise ValueError("두 축 영점 복귀를 지원하는 스케치와 초기 출력이 필요합니다.")
+        if not self.home_in_range():
+            raise ValueError("205틱이 확인된 두 축 범위를 벗어났습니다.")
         return self.send("HOME", "HOME", "current")
 
     def write(self, message):
@@ -108,6 +113,25 @@ class Servo01Link(Servo0Link):
         command = self.pending
         previous_armed = self.armed
         fields = line.split(",")
+        if fields[0] == "LIMITS":
+            if (
+                command != "HELLO"
+                or self.bounds is not None
+                or len(fields) != 6
+                or fields[1] != self.session
+                or not all(v.isascii() and v.isdecimal() and len(v) <= 3 for v in fields[2:])
+            ):
+                self.fail("수동 모터의 범위 응답이 올바르지 않습니다.")
+                return
+            low0, high0, low1, high1 = map(int, fields[2:])
+            if not (
+                RIGHT_TICKS <= low0 < high0 <= LEFT_TICKS
+                and TILT_MIN_TICKS <= low1 < high1 <= TILT_MAX_TICKS
+            ):
+                self.fail("두 축 운용 범위를 확인할 수 없습니다.")
+                return
+            self.bounds = ((low0, high0), (low1, high1))
+            return
         if len(fields) >= 2 and fields[1] in {"SERVO01_PAIR", "SERVO01_HOME"}:
             if fields[0] == "BOOT":
                 if command != "startup":
@@ -119,6 +143,9 @@ class Servo01Link(Servo0Link):
                     self.fail("스케치 시작 및 준비 응답이 다릅니다.")
                     return
                 self.sketch = fields[1]
+        if fields[0] == "READY" and self.bounds is None:
+            self.fail("설치별 두 축 범위를 보고하는 수동 펌웨어가 필요합니다.")
+            return
         if command in {"PAIR", "DISARM", "SET", "HOME"} and fields[0] == "ACK":
             if (
                 len(fields) != 5
@@ -133,13 +160,8 @@ class Servo01Link(Servo0Link):
                 values = [int(value) for value in fields[4].split(":")]
             except ValueError:
                 values = []
-            bounds = ((RIGHT_TICKS, LEFT_TICKS), (TILT_MIN_TICKS, TILT_MAX_TICKS))
             if len(values) != 2 or any(
-                not (
-                    bounds[channel][0] <= ticks <= bounds[channel][1]
-                    if self.initialized[channel]
-                    else ticks == -1
-                )
+                not (self.in_range(channel, ticks) if self.initialized[channel] else ticks == -1)
                 for channel, ticks in enumerate(values)
             ):
                 self.fail("두 축의 PWM 응답이 올바르지 않습니다.")
@@ -169,6 +191,8 @@ class Servo01Control(ManualControl):
     def begin_home(self):
         if not self.link.armed or not all(self.link.initialized):
             raise ValueError("먼저 두 축의 초기 출력과 구동 허가가 필요합니다.")
+        if not self.link.home_in_range():
+            raise ValueError("205틱이 확인된 두 축 범위를 벗어났습니다.")
         self.keys.clear()
         self.goal = None
         self.link.interrupt_motion()
@@ -184,7 +208,7 @@ class Servo01Control(ManualControl):
         super().stop()
 
     def press(self, key):
-        if not self.link.armed or self.lock_requested:
+        if not self.can_press(key):
             return
         if key in self.keys:
             return
@@ -205,12 +229,14 @@ class Servo01Control(ManualControl):
         return (pan if self.link.initialized[0] else 0, tilt if self.link.initialized[1] else 0)
 
     def release(self, key):
+        self.blocked_keys.discard(key)
         if key in self.keys:
             self.keys.remove(key)
             channel = 0 if key in {"a", "d", "left", "right"} else 1
             self.link.interrupt_axis(channel)
 
     def release_all(self):
+        self.blocked_keys.update(self.keys)
         if self.keys:
             self.keys.clear()
             self.link.interrupt_motion()
@@ -218,6 +244,8 @@ class Servo01Control(ManualControl):
     def move_to(self, angle):
         if not self.link.initialized[0]:
             raise ValueError("먼저 0번 모터의 초기 출력을 설정하세요.")
+        if not self.link.in_range(0, angle_to_ticks(angle)):
+            raise ValueError("0번 목표가 확인된 범위를 벗어났습니다.")
         self.cancel_home()
         super().move_to(angle)
 
@@ -260,6 +288,8 @@ class Servo01Control(ManualControl):
 
 
 class Servo01Window(Servo0Window):
+    direction_keys = ("a", "d", "left", "right", "w", "s", "up", "down")
+    firmware_confirmation = "장착 상태에 맞는 두 축 범위가 설정된 수동 스케치 업로드 확인"
     link_class = Servo01Link
     control_class = Servo01Control
     title = "0·1번 모터 수동 조작"
@@ -267,7 +297,7 @@ class Servo01Window(Servo0Window):
     sketch_name = "servo01_manual_safe"
     pad_text = "W / ↑\nA / ←             D / →\nS / ↓"
     footer = (
-        "0번·1번 80~330틱 시험 · 두 축 동시 이동 · 1번 안전 끝점 미확인\n"
+        "두 축은 장치가 보고한 설치별 명령 범위에서만 움직입니다.\n"
         "1번의 실제 위쪽 방향을 확인하세요. 0~180 숫자는 0번 명령 눈금입니다.\n"
         "키를 놓거나 잠근 뒤에도 마지막 PWM 목표까지 움직일 수 있습니다."
     )
@@ -279,6 +309,7 @@ class Servo01Window(Servo0Window):
         self.pending_init = None
         self.auto_start_pending = False
         self.home_flow = None
+        self.range_confirmed = tk.BooleanVar(master=parent, value=False)
         self.auto_home_saved = load_auto_home()
         super().__init__(parent, embedded=embedded)
         if not embedded:
@@ -287,6 +318,12 @@ class Servo01Window(Servo0Window):
             side="left"
         )
         self.auto_home = tk.BooleanVar(value=self.auto_home_saved)
+        ttk.Checkbutton(
+            self.controls_row.master,
+            text="표시된 두 축 범위의 모든 조합에서 간섭이 없음을 확인",
+            variable=self.range_confirmed,
+            command=self.range_confirmation_changed,
+        ).pack(anchor="w", before=self.controls_row)
         ttk.Checkbutton(
             self.pad.master,
             text="구동 허가 시 두 축 205틱 복귀",
@@ -319,6 +356,7 @@ class Servo01Window(Servo0Window):
         if self.control is not None:
             self.control.reverse_tilt = self.reverse.get()
             if getattr(self, "link", None) is not previous_link:
+                self.range_confirmed.set(False)
                 self.auto_start_pending = False
                 self.home_flow = None
                 self.pending_init = None
@@ -347,8 +385,13 @@ class Servo01Window(Servo0Window):
         self.auto_start_pending = False
         self.pending_init = None
         self.control.stop()
+        if not self.profile_confirmed():
+            return
         if self.link.sketch != "SERVO01_HOME":
             self.notice.set("영점 기능을 사용하려면 최신 servo01_manual_safe 스케치가 필요합니다.")
+            return
+        if not self.link.home_in_range():
+            self.notice.set("205틱이 확인된 범위를 벗어나 영점 복귀를 시작할 수 없습니다.")
             return
         self.home_flow = "prepare"
         self.notice.set("두 축 영점 복귀 준비 중 · 각 205틱")
@@ -407,9 +450,20 @@ class Servo01Window(Servo0Window):
             self.stop()
             self.notice.set(str(exc))
 
-    def begin_initialize(self, channel):
-        from tkinter import simpledialog
+    def profile_confirmed(self):
+        if self.link is not None and self.link.bounds is not None and self.range_confirmed.get():
+            return True
+        self.notice.set("연결 후 표시된 두 축 운용 범위를 확인하세요.")
+        return False
 
+    def range_confirmation_changed(self):
+        if self.range_confirmed.get() and (self.link is None or not self.link.ready):
+            self.range_confirmed.set(False)
+            self.notice.set("장치가 범위를 보고한 뒤 확인하세요.")
+        if not self.range_confirmed.get():
+            self.stop()
+
+    def begin_initialize(self, channel):
         if getattr(self, "home_flow", None) is not None or getattr(
             self, "auto_start_pending", False
         ):
@@ -425,28 +479,31 @@ class Servo01Window(Servo0Window):
         ):
             self.notice.set("연결 후 잠금 상태에서 아직 설정하지 않은 모터를 선택하세요.")
             return
+        if not self.profile_confirmed():
+            return
+        link = self.link
         if channel == 0:
-            value = simpledialog.askinteger(
+            value = self.ask_initial_value(
                 "0번 초기 출력",
                 "0~180 명령값을 선택하세요. 첫 출력 때 움직일 수 있습니다.",
-                minvalue=0,
-                maxvalue=180,
-                parent=self.window,
+                0,
+                180,
             )
         else:
-            value = simpledialog.askinteger(
+            low, high = link.bounds[1]
+            value = self.ask_initial_value(
                 "1번 초기 출력",
-                f"{TILT_MIN_TICKS}~{TILT_MAX_TICKS}틱을 선택하세요. "
-                "현재 위치와 다르면 첫 출력 때 움직일 수 있습니다.",
-                minvalue=TILT_MIN_TICKS,
-                maxvalue=TILT_MAX_TICKS,
-                parent=self.window,
+                f"{low}~{high}틱을 선택하세요. 현재 위치와 다르면 첫 출력 때 움직일 수 있습니다.",
+                low,
+                high,
             )
         if value is None:
             return
+        self.pending_init = (link, channel, value)
         if self.embedded:
             self.pad.focus_set()
-        self.pending_init = (channel, value)
+        if self.pending_init is None or self.link is not link or self.control.lock_requested:
+            return
         if self.link.channel != channel:
             self.link.select(channel)
         self.notice.set("초기 출력 준비 중")
@@ -463,7 +520,10 @@ class Servo01Window(Servo0Window):
         ):
             self.notice.set("영점 복귀가 끝날 때까지 기다리거나 잠그세요.")
             return
+        if not self.profile_confirmed():
+            return
         if self.link is not None and self.link.ready and self.auto_home.get():
+            self.block_preheld_keys()
             self.auto_start_pending = True
         else:
             super().arm()
@@ -495,6 +555,7 @@ class Servo01Window(Servo0Window):
         key = event.keysym.lower()
         if key in {"a", "d", "left", "right", "w", "s", "up", "down"} and not event.state & 0x0C:
             if self.control is not None:
+                self.cancel_key_release(key)
                 self.interrupt_auto_home()
                 channel = 0 if key in {"a", "d", "left", "right"} else 1
                 if self.control.link.ready and not self.control.link.initialized[channel]:
@@ -505,7 +566,11 @@ class Servo01Window(Servo0Window):
 
     def format_status(self, state, ticks):
         values = [value if value is not None else "미설정" for value in self.link.channel_ticks]
-        return f"{state} · 마지막 PWM 명령: 0번 {values[0]}틱 · 1번 {values[1]}틱"
+        pan, tilt = self.link.bounds
+        return (
+            f"{state} · 마지막 PWM 명령: 0번 {values[0]}틱 · 1번 {values[1]}틱\n"
+            f"설치 범위: 0번 {pan[0]}~{pan[1]}틱 · 1번 {tilt[0]}~{tilt[1]}틱"
+        )
 
     def poll(self):
         super().poll()
@@ -519,9 +584,15 @@ class Servo01Window(Servo0Window):
             return
         if self.link.pending:
             return
-        channel, value = self.pending_init
+        link, channel, value = self.pending_init
         self.pending_init = None
-        if self.link.channel != channel or self.link.armed:
+        if (
+            self.link is not link
+            or self.link.channel != channel
+            or self.link.armed
+            or self.control.lock_requested
+            or not self.profile_confirmed()
+        ):
             self.notice.set("초기 출력 설정이 취소됐습니다.")
             return
         try:

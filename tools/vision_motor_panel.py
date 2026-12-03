@@ -2,21 +2,49 @@
 
 import sys
 
-from tools.vision_motors import MAX_TICKS, MIN_TICKS, MotorProfile, MotorWorker, can_arm
+from tools.local_preferences import LOCAL_CONFIG, write_preference
+from tools.validate_config import strict_json
+from tools.vision_motors import (
+    DEFAULT_PAN_TICKS_PER_SECOND,
+    MAX_AUTO_TICKS_PER_SECOND,
+    MAX_TICKS,
+    MAX_TILT_TEST_TICKS_PER_SECOND,
+    MIN_TICKS,
+    MotorProfile,
+    MotorWorker,
+    can_arm,
+)
 
 AUTO_BOTH = "0·1번 자동 추종"
 AUTO_TILT = "1번 상하 자동 · 0번 명령 유지"
 MANUAL_TILT = "1번 키보드 수동 · 0번 명령 유지"
+RATE_FILES = {
+    AUTO_BOTH: "vision-rates-auto-both.json",
+    AUTO_TILT: "vision-rates-auto-tilt.json",
+    MANUAL_TILT: "vision-rates-manual-tilt.json",
+}
 AUTO_CONFIRMATION = "V+ ON 후 정착 확인\n두 축 운용 범위·방향 확인"
 TILT_CONFIRMATION = "V+ ON 후 정착 확인\n0번 고정·1번 운용 범위·방향 확인"
 MANUAL_CONFIRMATION = "V+ ON 후 정착 확인\n수동 시험 범위·회전 경로 확인"
 TILT_MODE_DEFAULTS = {
-    AUTO_TILT: (str(MIN_TICKS), str(MAX_TICKS), "2", "틱 증가 → 위"),
-    MANUAL_TILT: ("200", "210", "2", "틱 증가 → 위"),
+    AUTO_TILT: (
+        str(MIN_TICKS),
+        str(MAX_TICKS),
+        str(MAX_TILT_TEST_TICKS_PER_SECOND),
+        "틱 증가 → 위",
+    ),
+    MANUAL_TILT: ("200", "210", str(MAX_TILT_TEST_TICKS_PER_SECOND), "틱 증가 → 위"),
 }
 
 
-def _held_windows_jog_keys():
+def _validate_rates(mode, rates):
+    fields = {"pan_rate", "tilt_rate"} if mode == AUTO_BOTH else {"tilt_rate"}
+    if mode not in RATE_FILES or rates.keys() != fields:
+        raise ValueError("선택한 모드의 축별 속도를 확인하세요.")
+    MotorProfile(**rates, tilt_only=mode == AUTO_TILT, manual_tilt=mode == MANUAL_TILT)
+
+
+def _held_windows_jog_keys(virtual_keys=(("Up", 0x26), ("Down", 0x28))):
     if sys.platform != "win32":
         return ()
     from ctypes import c_int, c_short, windll
@@ -29,7 +57,7 @@ def _held_windows_jog_keys():
     # The GUI thread may still see a held key while its release is queued.
     return tuple(
         key
-        for key, virtual_key in (("Up", 0x26), ("Down", 0x28))
+        for key, virtual_key in virtual_keys
         if (physical_state(virtual_key) | queued_state(virtual_key)) & 0x8000
     )
 
@@ -43,21 +71,27 @@ class MotorPanel:
         self.is_closing = is_closing
         self.port = tk.StringVar()
         self.tilt_min, self.tilt_max = tk.StringVar(value="80"), tk.StringVar(value="330")
+        self.pan_rate = tk.StringVar(value=str(DEFAULT_PAN_TICKS_PER_SECOND))
         self.tilt_rate = tk.StringVar(value="5")
         self.direction = tk.StringVar(value="틱 증가 → 위")
         self.pan_image_reversed = tk.BooleanVar(value=False)
         self.mode = tk.StringVar(value=AUTO_BOTH)
         self._selected_mode = AUTO_BOTH
         self._mode_settings = {}
+        self.rate_notice = tk.StringVar()
+        self.restore_rates(AUTO_BOTH)
         self._pressed_keys = set()
         self._release_jobs = {}
         self.power_off, self.ready_to_move = tk.BooleanVar(), tk.BooleanVar()
         self.status = tk.StringVar(value="모터 미연결 · 기본 영상 기능 사용 가능")
         self.frame = ttk.LabelFrame(parent, text="카메라 모터", padding=12)
         self.frame.columnconfigure(0, weight=1)
-        ttk.Label(self.frame, text="0번 좌우 · 1번 상하 / 기본 80~330틱", wraplength=290).grid(
-            row=0, sticky="w", pady=(0, 8)
-        )
+        ttk.Label(
+            self.frame,
+            text="0번 좌우 · 1번 상하 / 기본 80~330틱\n"
+            f"두 축 자동 추종 속도는 각각 최대 {MAX_AUTO_TICKS_PER_SECOND}틱/초",
+            wraplength=290,
+        ).grid(row=0, sticky="w", pady=(0, 8))
         ports = ttk.Frame(self.frame)
         ports.grid(row=1, sticky="ew")
         ports.columnconfigure(0, weight=1)
@@ -71,13 +105,36 @@ class MotorPanel:
         settings = ttk.Frame(self.frame)
         settings.grid(row=2, sticky="ew", pady=8)
         self.settings = [(self.port_select, "normal")]
+        rate_inputs = []
+        for row, (label, variable) in enumerate(
+            (("0번 좌우 속도 (틱/초)", self.pan_rate), ("1번 상하 속도 (틱/초)", self.tilt_rate))
+        ):
+            ttk.Label(settings, text=label).grid(row=row, column=0, sticky="w", pady=3)
+            speed_input = ttk.Spinbox(
+                settings,
+                textvariable=variable,
+                from_=0.5,
+                to=MAX_AUTO_TICKS_PER_SECOND,
+                increment=0.5,
+                width=10,
+            )
+            speed_input.grid(row=row, column=1, sticky="ew", padx=(8, 0), pady=3)
+            rate_inputs.append(speed_input)
+            self.settings.append((speed_input, "normal"))
+        self.pan_rate_input, self.tilt_rate_input = rate_inputs
+        ttk.Button(settings, text="틱 속도 저장", command=self.save_rates).grid(
+            row=2, column=0, sticky="w", pady=3
+        )
+        ttk.Label(settings, textvariable=self.rate_notice, wraplength=150).grid(
+            row=2, column=1, sticky="w", padx=(8, 0)
+        )
         for row, (label, variable, values) in enumerate(
             (
                 ("1번 하한 틱", self.tilt_min, None),
                 ("1번 상한 틱", self.tilt_max, None),
-                ("1번 시험 속도 틱/초", self.tilt_rate, None),
                 ("1번 원본 기준 방향", self.direction, ("틱 증가 → 위", "틱 증가 → 아래")),
-            )
+            ),
+            start=3,
         ):
             ttk.Label(settings, text=label).grid(row=row, column=0, sticky="w", pady=3)
             widget = (
@@ -102,12 +159,12 @@ class MotorPanel:
             wrap=True,
             command=self.select_mode,
         )
-        self.mode_select.grid(row=4, column=0, columnspan=2, sticky="ew", pady=(4, 0))
+        self.mode_select.grid(row=6, column=0, columnspan=2, sticky="ew", pady=(4, 0))
         self.settings.append((self.mode_select, "readonly"))
         pan_image_reverse_check = ttk.Checkbutton(
             settings, text="0번 좌우 추종 방향 반전", variable=self.pan_image_reversed
         )
-        pan_image_reverse_check.grid(row=5, column=0, columnspan=2, sticky="w", pady=(4, 0))
+        pan_image_reverse_check.grid(row=7, column=0, columnspan=2, sticky="w", pady=(4, 0))
         self.settings.append((pan_image_reverse_check, "normal"))
         self.off_check = ttk.Checkbutton(
             self.frame,
@@ -171,6 +228,42 @@ class MotorPanel:
         except (ImportError, OSError) as exc:
             messagebox.showerror("포트 목록 확인", str(exc))
 
+    def restore_rates(self, mode):
+        try:
+            rates = strict_json((LOCAL_CONFIG / RATE_FILES[mode]).read_text(encoding="utf-8"))
+            _validate_rates(mode, rates)
+        except FileNotFoundError:
+            return
+        except (OSError, ValueError, RecursionError):
+            self.rate_notice.set("저장값 읽기 실패 · 기본 속도 사용")
+            return
+        if mode == AUTO_BOTH:
+            self.pan_rate.set(str(rates["pan_rate"]))
+        self.tilt_rate.set(str(rates["tilt_rate"]))
+        self.rate_notice.set("저장한 속도 불러옴")
+
+    def save_rates(self):
+        if self.is_closing():
+            return
+        mode = self.mode.get()
+        try:
+            rates = {"tilt_rate": float(self.tilt_rate.get())}
+            if mode == AUTO_BOTH:
+                rates["pan_rate"] = float(self.pan_rate.get())
+        except ValueError:
+            self.rate_notice.set("속도에 숫자를 입력하세요.")
+            return
+        try:
+            _validate_rates(mode, rates)
+            write_preference(LOCAL_CONFIG / RATE_FILES[mode], rates)
+        except (OSError, ValueError) as exc:
+            self.rate_notice.set(f"속도 저장 실패 · {exc}")
+            return
+        self.rate_notice.set(
+            (f"좌우 {self.pan_rate.get()} · " if mode == AUTO_BOTH else "")
+            + f"상하 {self.tilt_rate.get()} 저장됨"
+        )
+
     def select_mode(self):
         mode = self.mode.get()
         if mode == self._selected_mode:
@@ -188,6 +281,13 @@ class MotorPanel:
         values = self._mode_settings.get(mode) or TILT_MODE_DEFAULTS[mode]
         for setting, value in zip(settings, values, strict=True):
             setting.set(value)
+        self.rate_notice.set("")
+        if mode not in self._mode_settings:
+            self.restore_rates(mode)
+        self.tilt_rate_input.configure(
+            to=MAX_AUTO_TICKS_PER_SECOND if mode == AUTO_BOTH else MAX_TILT_TEST_TICKS_PER_SECOND
+        )
+        self.set_profile_locked(self.alive() or self.is_closing())
 
     def connect(self):
         if self.is_closing() or self.alive():
@@ -218,6 +318,11 @@ class MotorPanel:
                 tilt_only=mode == AUTO_TILT,
                 manual_tilt=mode == MANUAL_TILT,
                 pan_image_reversed=mode == AUTO_BOTH and self.pan_image_reversed.get(),
+                pan_rate=(
+                    float(self.pan_rate.get())
+                    if mode == AUTO_BOTH
+                    else DEFAULT_PAN_TICKS_PER_SECOND
+                ),
             )
             self.worker = MotorWorker(self.port.get().strip(), profile)
             self._view_key = None
@@ -314,7 +419,10 @@ class MotorPanel:
 
     def set_profile_locked(self, locked):
         for widget, normal in self.settings:
-            widget.configure(state="disabled" if locked else normal)
+            available = not locked and (
+                widget is not self.pan_rate_input or self.mode.get() == AUTO_BOTH
+            )
+            widget.configure(state=normal if available else "disabled")
 
     def poll(self):
         alive = self.alive()

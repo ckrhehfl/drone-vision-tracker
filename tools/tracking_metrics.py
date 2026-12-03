@@ -30,6 +30,7 @@ class SessionMetrics:
         self.timings = deque()
         self.frames = {}
         self.collection_frames = {}
+        self.recording = None
         self.last_display = None
         self.initial_performance = None
         self.ended, self.error = None, None
@@ -85,6 +86,7 @@ class SessionMetrics:
         self.discard("delay_hold_transitions")
 
     def processed(self, captured, started, finished, detection, method, *, yolo=None):
+        recording = self.recording
         with self.lock:
             self._event("process", finished)
             self.timings.append(
@@ -95,17 +97,21 @@ class SessionMetrics:
             if yolo is not None:
                 self.counts[f"yolo_{yolo['stage']}_frames"] += 1
             row = self.frames.get(captured) or self.collection_frames.get(captured)
-            if row is not None:
-                row.update(
+            if row is not None or recording is not None:
+                observation = dict(
                     processed=True,
                     box=list(detection[:4]) if detection is not None else None,
                     completed_s=finished - self.started,
                     method=method,
                 )
                 if yolo is not None:
-                    row["yolo"] = yolo
+                    observation["yolo"] = yolo
+                if row is not None:
+                    row.update(observation)
             if self.initial_performance is None and finished - self.started >= WINDOW_S:
                 self.initial_performance = self._snapshot(finished)
+        if recording is not None:
+            recording.observed(captured, observation)
 
     def displayed(self, captured, finished):
         with self.lock:
@@ -117,10 +123,10 @@ class SessionMetrics:
         with self.lock:
             self.error = str(error)
 
-    def finish(self):
+    def finish(self, at=None):
         with self.lock:
             if self.ended is None:
-                self.ended = time.monotonic()
+                self.ended = time.monotonic() if at is None else at
 
     def _snapshot(self, now):
         now = self.ended if self.ended is not None else now

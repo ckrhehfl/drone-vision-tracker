@@ -28,6 +28,25 @@ const int PAN_RIGHT_TICKS = 80;     // 180도 명령. 사용자가 지정한 오
 // 0번과 같은 시험 범위. 1번의 실제 안전 끝점과 각도는 미확인.
 const int TILT_MIN_TICKS = 80;
 const int TILT_MAX_TICKS = 330;
+#if defined(SERVO01_HARDWARE_ENABLED) && SERVO01_HARDWARE_ENABLED == 1 && \
+    defined(SERVO01_PAN_MIN_TICKS) && defined(SERVO01_PAN_MAX_TICKS) && \
+    defined(SERVO01_TILT_MIN_TICKS) && defined(SERVO01_TILT_MAX_TICKS)
+const long profileMin[2] = {SERVO01_PAN_MIN_TICKS, SERVO01_TILT_MIN_TICKS};
+const long profileMax[2] = {SERVO01_PAN_MAX_TICKS, SERVO01_TILT_MAX_TICKS};
+#else
+const long profileMin[2] = {0, 0}, profileMax[2] = {0, 0};
+#endif
+
+bool profileValid() {
+  for (byte ch = 0; ch < 2; ++ch)
+    if (profileMin[ch] < 80 || profileMax[ch] > 330 || profileMin[ch] >= profileMax[ch])
+      return false;
+  return true;
+}
+
+bool insideProfile(byte channel, int ticks) {
+  return ticks >= profileMin[channel] && ticks <= profileMax[channel];
+}
 const int PAN_CENTER_TICKS = (PAN_RIGHT_TICKS + PAN_LEFT_TICKS) / 2;
 const int TILT_CENTER_TICKS = (TILT_MIN_TICKS + TILT_MAX_TICKS) / 2;
 const int JOG_TICKS = 10;
@@ -116,7 +135,7 @@ bool moveTo(byte channel, int ticks, bool requireMotionLease) {
   // 숫자 입력과 미세 이동 모두 사용자가 지정한 절대 PWM 끝점으로 제한한다.
   int minTicks = channel == PAN_CHANNEL ? PAN_RIGHT_TICKS : TILT_MIN_TICKS;
   int maxTicks = channel == PAN_CHANNEL ? PAN_LEFT_TICKS : TILT_MAX_TICKS;
-  if (ticks < minTicks || ticks > maxTicks) {
+  if (!ready || ticks < minTicks || ticks > maxTicks || !insideProfile(channel, ticks)) {
     Serial.println(F("Target outside channel test range."));
     return false;
   }
@@ -161,6 +180,7 @@ void replyAxes(uint32_t sequence, const char *state) {
 void setup() {
   Serial.begin(115200);
   Serial.println(F("BOOT,SERVO01_HOME"));
+  if (!profileValid()) return;
   Wire.begin();
   Wire.setWireTimeout(25000, true);
 
@@ -264,8 +284,18 @@ void handleCommand(char *line) {
       activeChannel = PAN_CHANNEL;
       targetTicks = channelTicks[PAN_CHANNEL];
     }
-    strcpy(session, parts[1]);
-    lastSequence = 0;
+    if (strcmp(session, parts[1]) != 0) {
+      strcpy(session, parts[1]);
+      lastSequence = 0;
+    }
+    if (ready) {
+      Serial.print(F("LIMITS,")); Serial.print(session);
+      for (byte ch = 0; ch < 2; ++ch) {
+        Serial.print(','); Serial.print((int)profileMin[ch]);
+        Serial.print(','); Serial.print((int)profileMax[ch]);
+      }
+      Serial.println();
+    }
     Serial.print(F("READY,SERVO01_HOME,")); Serial.print(session); Serial.print(',');
     Serial.print(ready ? F("OK,") : F("FAULT,")); Serial.println(targetTicks);
     return;
@@ -317,7 +347,6 @@ void handleCommand(char *line) {
     if (armed && millis() - lastCommand >= WATCHDOG_MS - WRITE_MARGIN_MS) {
       stopMotion(); reply("ERR", sequence, "TIMEOUT"); return;
     }
-    if (armed) lastCommand = millis();
     reply("ACK", sequence, "SELECTED");
     return;
   }
@@ -328,6 +357,7 @@ void handleCommand(char *line) {
       reply("ERR", sequence, "LIMIT"); return;
     }
     int ticks = activeChannel == PAN_CHANNEL ? angleToTicks(input) : input;
+    if (!insideProfile(activeChannel, ticks)) { reply("ERR", sequence, "LIMIT"); return; }
     if (!enableAtomicWrites() || !moveTo(activeChannel, ticks, false)) {
       fail(); reply("ERR", sequence, "I2C"); return;
     }
@@ -336,6 +366,7 @@ void handleCommand(char *line) {
     return;
   }
   if (count == 3 && strcmp(parts[0], "ARM") == 0 && targetTicks >= 0) {
+    if (armed) { stopMotion(); reply("ERR", sequence, "ALREADY_ARMED"); return; }
     if (!enableAtomicWrites() || !outputMatches(0) || !outputMatches(1)) {
       fail(); reply("ERR", sequence, "I2C"); return;
     }
@@ -363,6 +394,9 @@ void handleCommand(char *line) {
     if (channelTicks[0] < 0 || channelTicks[1] < 0) {
       stopMotion(); reply("ERR", sequence, "NOT_INITIALIZED"); return;
     }
+    if (!insideProfile(0, PAN_CENTER_TICKS) || !insideProfile(1, TILT_CENTER_TICKS)) {
+      stopMotion(); reply("ERR", sequence, "LIMIT"); return;
+    }
     destinationTicks[0] = PAN_CENTER_TICKS;
     destinationTicks[1] = TILT_CENTER_TICKS;
     lastCommand = millis();
@@ -370,6 +404,7 @@ void handleCommand(char *line) {
     return;
   }
   if (count == 4 && strcmp(parts[0], "PAIR") == 0 && strlen(parts[3]) == 2) {
+    int next[2];
     for (byte channel = 0; channel < 2; channel++) {
       char direction = parts[3][channel];
       if ((direction != '+' && direction != '-' && direction != '0') ||
@@ -382,9 +417,13 @@ void handleCommand(char *line) {
       int lo = channel == PAN_CHANNEL ? PAN_RIGHT_TICKS : TILT_MIN_TICKS;
       int hi = channel == PAN_CHANNEL ? PAN_LEFT_TICKS : TILT_MAX_TICKS;
       int offset = direction == '+' ? JOG_TICKS : direction == '-' ? -JOG_TICKS : 0;
-      destinationTicks[channel] = direction == '0' ? channelTicks[channel] :
-                                  constrain(channelTicks[channel] + offset, lo, hi);
+      next[channel] = direction == '0' ? channelTicks[channel] :
+                      constrain(channelTicks[channel] + offset, lo, hi);
+      if (next[channel] >= 0 && !insideProfile(channel, next[channel])) {
+        stopMotion(); reply("ERR", sequence, "LIMIT"); return;
+      }
     }
+    destinationTicks[0] = next[0]; destinationTicks[1] = next[1];
     lastCommand = millis();
     replyAxes(sequence, "PAIR");
     return;
@@ -394,8 +433,9 @@ void handleCommand(char *line) {
     int minTicks = activeChannel == PAN_CHANNEL ? PAN_RIGHT_TICKS : TILT_MIN_TICKS;
     int maxTicks = activeChannel == PAN_CHANNEL ? PAN_LEFT_TICKS : TILT_MAX_TICKS;
     holdTargets();
-    destinationTicks[activeChannel] = constrain(targetTicks + (parts[3][0] == '+' ? JOG_TICKS : -JOG_TICKS),
-                                                minTicks, maxTicks);
+    int next = constrain(targetTicks + (parts[3][0] == '+' ? JOG_TICKS : -JOG_TICKS), minTicks, maxTicks);
+    if (!insideProfile(activeChannel, next)) { stopMotion(); reply("ERR", sequence, "LIMIT"); return; }
+    destinationTicks[activeChannel] = next;
     lastCommand = millis();
     reply("ACK", sequence, "STEP");
     return;
@@ -403,6 +443,9 @@ void handleCommand(char *line) {
   if (count == 4 && strcmp(parts[0], "SET") == 0 && activeChannel == PAN_CHANNEL) {
     uint32_t angle;
     if (!parseUnsigned(parts[3], angle) || angle > 180) {
+      stopMotion(); reply("ERR", sequence, "LIMIT"); return;
+    }
+    if (!insideProfile(PAN_CHANNEL, angleToTicks(angle))) {
       stopMotion(); reply("ERR", sequence, "LIMIT"); return;
     }
     holdTargets();

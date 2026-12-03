@@ -86,6 +86,12 @@ def vision_firmware(tmp_path_factory):
         "fail2",
         "fail3",
         "fail4",
+        "rate-invalid",
+        "rate-slow-check",
+        "rate-slow-write",
+        "rate-watchdog",
+        "rate-legacy",
+        *(f"rate-fail{i}" for i in range(5)),
     ],
 )
 def test_real_vision_firmware_guards(vision_firmware, scenario):
@@ -99,12 +105,8 @@ def test_default_vision_build_cannot_arm(vision_firmware):
     subprocess.run([str(binaries[0]), "diag-normal"], check=True, env=env)
 
 
-@pytest.mark.parametrize("center_after_ack", [False, True])
-def test_controller_to_real_vision_sketch_tracks_both_axes_and_holds(
-    vision_firmware, center_after_ack
-):
-    from tools.vision_motors import MotorProfile, MotorWorker, TicksLink
-
+@pytest.fixture
+def firmware_port(vision_firmware):
     binaries, env = vision_firmware
     process = subprocess.Popen(
         [str(binaries[1]), "protocol"],
@@ -141,9 +143,53 @@ def test_controller_to_real_vision_sketch_tracks_both_axes_and_holds(
             del self.buffer[:count]
             return data
 
+        def state(self):
+            process.stdin.write("@STATE\n")
+            process.stdin.flush()
+            return tuple(map(int, process.stdout.readline().strip().split(",")))
+
         def close(self):
             process.stdin.close()
             assert process.wait(timeout=3) == 0, process.stderr.read()
+
+    device = Device()
+    try:
+        yield device
+    finally:
+        if not process.stdin.closed:
+            device.close()
+
+
+@pytest.mark.parametrize(
+    ("pan_rate", "tilt_rate", "expected"),
+    [(100, 12.5, (228, 203)), (12.5, 100, (210, 185)), (100, 100, (228, 185)), (5, 20, (209, 201))],
+)
+def test_app_sets_independent_rates_on_actual_sketch(firmware_port, pan_rate, tilt_rate, expected):
+    from tools.vision_motors import MotorProfile, TicksLink
+
+    link = TicksLink(firmware_port, MotorProfile(pan_rate=pan_rate, tilt_rate=tilt_rate))
+    link.connect()
+    assert not link.armed and link.ticks == (208, 205)
+    link.request("ARM")
+    link.request("SET_TICKS", 330, 80)
+    firmware_port.exchange("@TICK,19")
+    assert firmware_port.state()[:2] == (208, 205)
+    firmware_port.exchange("@TICK,1")
+    firmware_port.exchange("@TICK,180")
+    assert link.request("HOLD") == expected
+    firmware_port.exchange("@TICK,100")
+    assert firmware_port.state()[:2] == expected
+    link.request("SET_TICKS", expected[0] - 1, expected[1] + 1)
+    firmware_port.exchange("@TICK,200")
+    assert link.request("DISARM") == (expected[0] - 1, expected[1] + 1)
+    assert firmware_port.state()[2:] == (0, 4)
+
+
+@pytest.mark.parametrize("center_after_ack", [False, True])
+def test_controller_to_real_vision_sketch_tracks_both_axes_and_holds(
+    firmware_port, center_after_ack
+):
+    from tools.vision_motors import MotorProfile, MotorWorker, TicksLink
 
     class Clock:
         now = 0.0
@@ -154,7 +200,7 @@ def test_controller_to_real_vision_sketch_tracks_both_axes_and_holds(
         def sleep(self, seconds):
             self.now += seconds
 
-    device, profile, clock = Device(), MotorProfile(), Clock()
+    device, profile, clock = firmware_port, MotorProfile(), Clock()
     link = TicksLink(device, profile, clock=clock, sleep=clock.sleep)
     try:
         link.connect()
@@ -175,7 +221,7 @@ def test_controller_to_real_vision_sketch_tracks_both_axes_and_holds(
             assert profile.command_ticks(controller.snapshot()) == (207, 205)
             worker._follow_both_cycle(link)
             assert device.commands[-1] == b"SET_TICKS" and worker.ticks == (208, 205)
-            device.exchange("@TICK,50")
+            device.exchange("@TICK,100")
             clock.sleep(0.04)
             controller.update(clock(), (100, 100), (30, 40, 50, 60))
             clock.sleep(0.01)
@@ -204,8 +250,6 @@ def test_controller_to_real_vision_sketch_tracks_both_axes_and_holds(
         clock.sleep(0.2)
         assert controller.snapshot().state == "HOLD"
         link.request("DISARM")
-        process.stdin.write("@STATE\n")
-        process.stdin.flush()
-        assert process.stdout.readline().strip() == f"{pan},{tilt},0,4"
+        assert device.state() == (pan, tilt, 0, 4)
     finally:
         link.close()

@@ -57,8 +57,22 @@ def check_firmware(root: Path) -> None:
             ),
         )
         vision_builds = (("disabled", ""), ("enabled", "-DVISION_HARDWARE_ENABLED=1"))
+        dual_manual_builds = (
+            ("disabled", ""),
+            (
+                "synthetic-profile",
+                "-DSERVO01_HARDWARE_ENABLED=1 -DSERVO01_PAN_MIN_TICKS=198 "
+                "-DSERVO01_PAN_MAX_TICKS=216 -DSERVO01_TILT_MIN_TICKS=195 "
+                "-DSERVO01_TILT_MAX_TICKS=218",
+            ),
+        )
+        dual_manual = root / "firmware/servo01_manual_safe/servo01_manual_safe.ino"
         for source in sorted(sources):
-            builds = {pan0: pan0_builds, vision: vision_builds}.get(source, (("manual", ""),))
+            builds = {
+                pan0: pan0_builds,
+                vision: vision_builds,
+                dual_manual: dual_manual_builds,
+            }.get(source, (("manual", ""),))
             for name, flags in builds:
                 print(
                     f"RUN Arduino Uno compile-only: {source.parent.name}/{name}; no port/upload",

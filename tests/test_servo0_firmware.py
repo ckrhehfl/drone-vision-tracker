@@ -43,6 +43,7 @@ struct SerialMock {
     template<typename T> void print(T n) { output += std::to_string(n); }
     void print(byte n, int) { char s[8]; snprintf(s, sizeof(s), "%X", n); output += s; }
     template<typename T> void println(T value) { print(value); output += '\n'; }
+    void println() { output += '\n'; }
 };
 
 struct WireMock {
@@ -131,6 +132,16 @@ void command(const char *text) {
 
 int main(int argc, char **argv) {
     assert(argc == 2);
+    if (!strcmp(argv[1], "replayed-handshake")) {
+        setup(); command("HELLO,ABCDEF12"); command("INIT,ABCDEF12,1,90");
+        command("ARM,ABCDEF12,2"); command("SET,ABCDEF12,3,180");
+        fakeTime += STEP_MS; loop();
+        int last = fakeOff, writes = pwmWrites;
+        command("HELLO,ABCDEF12"); command("ARM,ABCDEF12,2"); command("SET,ABCDEF12,3,180");
+        fakeTime += STEP_MS; loop();
+        assert(!armed && lastSequence == 3 && fakeOff == last && pwmWrites == writes);
+        return 0;
+    }
     if (!strcmp(argv[1], "range")) {
         fakeOff = visibleOff = 410;
         setup();
@@ -305,6 +316,7 @@ def test_actual_sketch_keeps_output_locked_across_startup_timeout_and_reset(tmp_
     )
     for scenario in (
         "normal",
+        "replayed-handshake",
         "range",
         "inverted",
         "full-off",
@@ -404,6 +416,44 @@ int main(int argc, char **argv) {
             Serial.output.clear();
             std::cout << std::endl;
         }
+        return 0;
+    }
+    if (!strcmp(argv[1], "profile-locked")) {
+        setup(); command("HELLO,ABCDEF12"); command("INIT,ABCDEF12,1,90");
+        command("ARM,ABCDEF12,2"); command("PAIR,ABCDEF12,3,++");
+        fakeTime += STEP_MS; loop();
+        assert(!ready && !armed && pwmWrites == 0 && offs[0] == 0x1000 && offs[1] == 0x1000);
+        return 0;
+    }
+    if (!strcmp(argv[1], "profile-narrow")) {
+        setup(); command("HELLO,ABCDEF12");
+        assert(Serial.output.find("LIMITS,ABCDEF12,195,215,200,220") != std::string::npos);
+        command("INIT,ABCDEF12,1,0"); assert(pwmWrites == 0);
+        command("INIT,ABCDEF12,2,90"); command("CHANNEL,ABCDEF12,3,1");
+        command("INIT,ABCDEF12,4,199"); assert(pwmWrites == 1);
+        command("INIT,ABCDEF12,5,210"); command("ARM,ABCDEF12,6");
+        command("PAIR,ABCDEF12,7,++"); fakeTime += STEP_MS; loop();
+        assert(armed && offs[0] == 206 && offs[1] == 211);
+        command("PAIR,ABCDEF12,8,-+"); fakeTime += STEP_MS; loop();
+        assert(!armed && offs[0] == 206 && offs[1] == 211 && pwmWrites == 4);
+        command("CHANNEL,ABCDEF12,9,0"); command("ARM,ABCDEF12,10");
+        command("SET,ABCDEF12,11,180"); fakeTime += STEP_MS; loop();
+        assert(!armed && pwmWrites == 4);
+        return 0;
+    }
+    if (!strcmp(argv[1], "nonmotion-lease")) {
+        setup(); command("HELLO,ABCDEF12"); command("INIT,ABCDEF12,1,90");
+        command("CHANNEL,ABCDEF12,2,1"); command("INIT,ABCDEF12,3,205");
+        command("ARM,ABCDEF12,4"); unsigned long started = lastCommand;
+        fakeTime += 400; command("CHANNEL,ABCDEF12,5,0");
+        assert(armed && lastCommand == started);
+        fakeTime += 101; command("PAIR,ABCDEF12,6,++"); command("SET,ABCDEF12,7,180");
+        assert(!armed && pwmWrites == 2);
+        command("ARM,ABCDEF12,8"); started = lastCommand;
+        fakeTime += 400; command("ARM,ABCDEF12,9");
+        assert(lastCommand == started && !armed);
+        fakeTime += 101; command("PAIR,ABCDEF12,10,++"); loop();
+        assert(!armed && pwmWrites == 2);
         return 0;
     }
     if (!strcmp(argv[1], "home-uninitialized")) {
@@ -608,8 +658,7 @@ int main(int argc, char **argv) {
 """
 
 
-@pytest.fixture(scope="module")
-def dual_firmware_binary(tmp_path_factory):
+def build_dual_firmware(tmp_path_factory, flags):
     tmp_path = tmp_path_factory.mktemp("dual-firmware")
     compiler = shutil.which("c++") or shutil.which("g++") or shutil.which("clang++")
     if compiler is None:
@@ -624,6 +673,7 @@ def dual_firmware_binary(tmp_path_factory):
         [
             compiler,
             "-std=c++17",
+            *flags,
             "-I",
             str(tmp_path),
             "-I",
@@ -639,8 +689,23 @@ def dual_firmware_binary(tmp_path_factory):
     return binary
 
 
+@pytest.fixture(scope="module")
+def dual_firmware_binary(tmp_path_factory):
+    return build_dual_firmware(
+        tmp_path_factory,
+        [
+            "-DSERVO01_HARDWARE_ENABLED=1",
+            "-DSERVO01_PAN_MIN_TICKS=80",
+            "-DSERVO01_PAN_MAX_TICKS=330",
+            "-DSERVO01_TILT_MIN_TICKS=80",
+            "-DSERVO01_TILT_MAX_TICKS=330",
+        ],
+    )
+
+
 def test_dual_firmware_isolates_channels_and_enforces_tilt_test_range(dual_firmware_binary):
     for scenario in (
+        "nonmotion-lease",
         "normal",
         "active",
         "min",
@@ -663,6 +728,29 @@ def test_dual_firmware_isolates_channels_and_enforces_tilt_test_range(dual_firmw
         subprocess.run(
             [str(dual_firmware_binary), scenario], check=True, capture_output=True, text=True
         )
+
+
+@pytest.mark.parametrize(
+    ("enabled", "limits", "scenario"),
+    [
+        (False, (), "profile-locked"),
+        (False, (195, 215, 200, 220), "profile-locked"),
+        (True, (195, 215, 200), "profile-locked"),
+        (True, (195, 215, 220, 200), "profile-locked"),
+        (True, (195, 331, 200, 220), "profile-locked"),
+        (True, (195, 215, 200, 220), "profile-narrow"),
+    ],
+)
+def test_dual_outputs_require_the_installed_combined_range(
+    tmp_path_factory, enabled, limits, scenario
+):
+    fields = ("PAN_MIN", "PAN_MAX", "TILT_MIN", "TILT_MAX")
+    flags = ["-DSERVO01_HARDWARE_ENABLED=1"] if enabled else []
+    flags += [
+        f"-DSERVO01_{name}_TICKS={value}" for name, value in zip(fields, limits, strict=False)
+    ]
+    binary = build_dual_firmware(tmp_path_factory, flags)
+    subprocess.run([str(binary), scenario], check=True, capture_output=True, text=True)
 
 
 @pytest.mark.parametrize("interrupt", [False, True])
@@ -757,6 +845,7 @@ def test_auto_home_gui_and_firmware_exchange_commands(dual_firmware_binary, inte
         window.closed, window.reported_fault = False, False
         window.status, window.notice, window.power_reset = Value(), Value(), Value(True)
         window.auto_home, window.auto_home_saved = Value(True), True
+        window.range_confirmed = Value(True)
         window.auto_start_pending, window.home_flow, window.pending_init = False, None, None
         window.start_auto_home()
 

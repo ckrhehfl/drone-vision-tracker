@@ -1,14 +1,16 @@
 """GUI actions use fakes and never open a Tk window or real port."""
 
+import json
 import sys
 import threading
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 
 from tools.camera_gui import CameraGUI
-from tools.vision_motor_panel import AUTO_BOTH, AUTO_TILT, MANUAL_TILT, MotorPanel
+from tools.vision_motor_panel import AUTO_BOTH, AUTO_TILT, MANUAL_TILT, RATE_FILES, MotorPanel
 
 
 class Control:
@@ -26,7 +28,14 @@ class Control:
 
 
 @pytest.fixture
-def panel(monkeypatch):
+def rate_dir(monkeypatch, tmp_path):
+    path = tmp_path / "local"
+    monkeypatch.setattr("tools.vision_motor_panel.LOCAL_CONFIG", path)
+    return path
+
+
+@pytest.fixture
+def panel(monkeypatch, rate_dir):
     errors = []
     monkeypatch.setitem(
         sys.modules,
@@ -38,6 +47,7 @@ def panel(monkeypatch):
         "port": "fake",
         "tilt_min": "80",
         "tilt_max": "330",
+        "pan_rate": "10",
         "tilt_rate": "5",
         "direction": "틱 증가 → 위",
         "pan_image_reversed": False,
@@ -45,6 +55,7 @@ def panel(monkeypatch):
         "power_off": False,
         "ready_to_move": False,
         "status": "미연결",
+        "rate_notice": "",
     }.items():
         setattr(p, name, Control(value))
     for name in (
@@ -52,6 +63,8 @@ def panel(monkeypatch):
         "refresh_button",
         "off_check",
         "mode_select",
+        "pan_rate_input",
+        "tilt_rate_input",
         "pan_image_reverse_check",
         "ready_check",
         "arm_button",
@@ -62,7 +75,12 @@ def panel(monkeypatch):
     p.worker, p.get_session = None, lambda: None
     p.is_closing = lambda: False
     p.jog_button.winfo_viewable = lambda: True
-    p.settings = [(p.mode_select, "readonly"), (p.pan_image_reverse_check, "normal")]
+    p.settings = [
+        (p.mode_select, "readonly"),
+        (p.pan_rate_input, "normal"),
+        (p.tilt_rate_input, "normal"),
+        (p.pan_image_reverse_check, "normal"),
+    ]
     p._pressed_keys = set()
     p._release_jobs = {}
     p._selected_mode = AUTO_BOTH
@@ -70,9 +88,8 @@ def panel(monkeypatch):
     return p, errors
 
 
-def test_motor_selectors_keep_input_in_the_window(monkeypatch):
-    from serial.tools import list_ports
-
+@pytest.fixture
+def widgets(monkeypatch, rate_dir):
     ttk = Mock()
     ttk.Combobox.side_effect = AssertionError("native menu can block live controls")
     ttk.Spinbox.side_effect = lambda *_args, **_options: Mock()
@@ -81,6 +98,13 @@ def test_motor_selectors_keep_input_in_the_window(monkeypatch):
         "tkinter",
         SimpleNamespace(StringVar=Control, BooleanVar=Control, ttk=ttk, messagebox=Mock()),
     )
+    return ttk
+
+
+def test_motor_selectors_keep_input_in_the_window(monkeypatch, widgets):
+    from serial.tools import list_ports
+
+    ttk = widgets
     found = [SimpleNamespace(device="fake-port-1"), SimpleNamespace(device="fake-port-2")]
     monkeypatch.setattr(list_ports, "comports", lambda: found)
     p = MotorPanel(Mock(), lambda: None, lambda: False)
@@ -88,20 +112,104 @@ def test_motor_selectors_keep_input_in_the_window(monkeypatch):
     assert ttk.Checkbutton.call_args_list[0].kwargs["variable"] is p.pan_image_reversed
     assert [call.kwargs["textvariable"] for call in ttk.Spinbox.call_args_list] == [
         p.port,
+        p.pan_rate,
+        p.tilt_rate,
         p.direction,
         p.mode,
     ]
+    p.pan_rate.set("4.5")
+    p.tilt_rate.set("6.5")
     p.mode.set(AUTO_TILT)
     ttk.Spinbox.call_args.kwargs["command"]()
     assert p.tilt_rate.get() == "2"
+    p.pan_rate_input.configure.assert_called_with(state="disabled")
+    p.tilt_rate_input.configure.assert_any_call(to=2)
+    p.mode.set(AUTO_BOTH)
+    p.select_mode()
+    assert (p.pan_rate.get(), p.tilt_rate.get()) == ("4.5", "6.5")
+    p.pan_rate_input.configure.assert_called_with(state="normal")
+    p.tilt_rate_input.configure.assert_any_call(to=100)
 
     p.port.set("entered-port")
+    p.port_select.configure.reset_mock()
     p.refresh()
     p.port_select.configure.assert_called_once_with(values=("fake-port-1", "fake-port-2"))
     found.clear()
     p.refresh()
     p.port_select.configure.assert_called_with(values=("entered-port",))
     assert p.port.get() == "entered-port" and p.worker is None
+
+
+def test_save_button_restores_only_the_selected_modes_speeds_on_restart(widgets, rate_dir):
+    p = MotorPanel(Mock(), lambda: None, lambda: False)
+    save = next(
+        call.kwargs["command"]
+        for call in widgets.Button.call_args_list
+        if call.kwargs["text"] == "틱 속도 저장"
+    )
+    p.pan_rate.set("87.5")
+    p.tilt_rate.set("100")
+    p.tilt_min.set("199")
+    p.pan_image_reversed.set(True)
+    p.ready_to_move.set(True)
+    save()
+    p.pan_rate.set("42")
+    for mode, speed in [(AUTO_TILT, "1.5"), (MANUAL_TILT, "0.75")]:
+        p.mode.set(mode)
+        p.select_mode()
+        assert p.tilt_rate.get() == "2"
+        p.tilt_rate.set(speed)
+        save()
+        assert json.loads((rate_dir / RATE_FILES[mode]).read_text()) == {"tilt_rate": float(speed)}
+
+    fresh = MotorPanel(Mock(), lambda: None, lambda: False)
+    assert (float(fresh.pan_rate.get()), float(fresh.tilt_rate.get())) == (87.5, 100)
+    assert fresh.worker is None and not fresh.port.get() and not fresh.ready_to_move.get()
+    assert not fresh.pan_image_reversed.get() and fresh.tilt_min.get() == "80"
+    for mode, rate in [(MANUAL_TILT, 0.75), (AUTO_TILT, 1.5), (AUTO_BOTH, 100)]:
+        fresh.mode.set(mode)
+        fresh.select_mode()
+        assert float(fresh.tilt_rate.get()) == rate
+
+
+@pytest.mark.parametrize("mode", [AUTO_BOTH, AUTO_TILT, MANUAL_TILT])
+def test_invalid_rate_save_preserves_file_and_other_modes(panel, rate_dir, mode):
+    p, _ = panel
+    p.mode.set(mode)
+    p.select_mode()
+    p.save_rates()
+    path = rate_dir / RATE_FILES[mode]
+    old = path.read_bytes()
+    for invalid in ("101" if mode == AUTO_BOTH else "2.5", "nan", "", "0"):
+        p.tilt_rate.set(invalid)
+        p.save_rates()
+        assert path.read_bytes() == old
+        assert "저장됨" not in p.rate_notice.get()
+    assert list(rate_dir.iterdir()) == [path]
+
+
+@pytest.mark.parametrize(
+    "text",
+    ['{"pan_rate":70,"tilt_rate":101}', '{"pan_rate":false,"tilt_rate":2}', '{"tilt_rate":5}', "{"],
+)
+def test_damaged_preferences_restore_both_defaults(widgets, rate_dir, text):
+    rate_dir.mkdir()
+    (rate_dir / RATE_FILES[AUTO_BOTH]).write_text(text)
+    p = MotorPanel(Mock(), lambda: None, lambda: False)
+    assert (p.pan_rate.get(), p.tilt_rate.get()) == ("10", "5")
+    assert "기본 속도" in p.rate_notice.get() and p.worker is None
+
+
+def test_failed_rate_file_replace_leaves_previous_speeds(panel, rate_dir, monkeypatch):
+    p, _ = panel
+    p.save_rates()
+    path = rate_dir / RATE_FILES[AUTO_BOTH]
+    old = path.read_bytes()
+    monkeypatch.setattr(Path, "replace", Mock(side_effect=OSError("read only")))
+    p.pan_rate.set("80")
+    p.save_rates()
+    assert "저장 실패" in p.rate_notice.get()
+    assert path.read_bytes() == old and list(rate_dir.iterdir()) == [path]
 
 
 @pytest.mark.parametrize("mode", [AUTO_BOTH, AUTO_TILT, MANUAL_TILT])
@@ -112,6 +220,8 @@ def test_connection_requires_power_off_and_valid_profile_before_worker(panel, mo
     def create(port, profile):
         def start():
             assert p.mode_select.options["state"] == "disabled"
+            assert p.pan_rate_input.options["state"] == "disabled"
+            assert p.tilt_rate_input.options["state"] == "disabled"
             assert p.pan_image_reverse_check.options["state"] == "disabled"
             started.append((port, profile))
 
@@ -129,18 +239,27 @@ def test_connection_requires_power_off_and_valid_profile_before_worker(panel, mo
     p.tilt_max.set("330")
     p.pan_image_reversed.set(True)
     p.mode.set(mode)
-    if mode != AUTO_BOTH:
+    if mode == AUTO_BOTH:
+        p.pan_rate.set("100.5")
+        p.connect()
+        assert errors and not started
+        errors.clear()
+        p.pan_rate.set("4.5")
+        p.tilt_rate.set("100")
+    else:
         p.connect()
         assert errors and not started
         errors.clear()
         p.select_mode()
     p.connect()
-    assert not errors and started[0][1].tilt_direction == 1
-    assert started[0][1].tilt_only is (mode == AUTO_TILT)
-    assert started[0][1].manual_tilt is (mode == MANUAL_TILT)
-    assert started[0][1].pan_image_reversed is (mode == AUTO_BOTH)
+    profile = started[0][1]
+    assert not errors and profile.tilt_direction == 1
+    assert profile.tilt_only is (mode == AUTO_TILT)
+    assert profile.manual_tilt is (mode == MANUAL_TILT)
+    assert profile.pan_image_reversed is (mode == AUTO_BOTH)
+    if mode == AUTO_BOTH:
+        assert (profile.pan_rate, profile.tilt_rate) == (4.5, 100)
     if mode == AUTO_TILT:
-        profile = started[0][1]
         assert (profile.tilt_min, profile.tilt_max, profile.tilt_rate) == (80, 330, 2)
     assert not p.power_off.get() and not p.ready_to_move.get()
 

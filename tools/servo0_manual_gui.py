@@ -1,6 +1,7 @@
 """Manual channel-zero controls for the servo0_manual_safe Arduino sketch."""
 
 import secrets
+import sys
 import time
 
 LEFT_TICKS = 330
@@ -9,6 +10,47 @@ JOG_TICKS = 10
 JOG_INTERVAL = 0.25
 HOLD_INTERVAL = 0.12
 ACK_TIMEOUT = 0.3
+
+
+def held_direction_keys(keys):
+    """Keys already down when the pad receives focus must first be released."""
+    try:
+        if sys.platform == "win32":
+            from tools.vision_motor_panel import _held_windows_jog_keys
+
+            codes = {
+                "a": 65,
+                "d": 68,
+                "w": 87,
+                "s": 83,
+                "left": 37,
+                "up": 38,
+                "right": 39,
+                "down": 40,
+            }
+            return _held_windows_jog_keys([(key, codes[key]) for key in keys])
+        if sys.platform == "darwin":
+            from ctypes import CDLL, c_bool, c_int32, c_uint16
+
+            cg = CDLL("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
+            cg.CGPreflightListenEventAccess.restype = c_bool
+            if cg.CGPreflightListenEventAccess():
+                state = cg.CGEventSourceKeyState
+                state.argtypes, state.restype = (c_int32, c_uint16), c_bool
+                codes = {
+                    "a": 0,
+                    "s": 1,
+                    "d": 2,
+                    "w": 13,
+                    "left": 123,
+                    "right": 124,
+                    "down": 125,
+                    "up": 126,
+                }
+                return tuple(key for key in keys if state(0, codes[key]))
+    except (OSError, AttributeError):
+        pass
+    return keys
 
 
 def angle_to_ticks(angle):
@@ -180,6 +222,9 @@ class Servo0Link:
         try:
             now = self.clock()
             if self.pending and now >= self.deadline:
+                if self.ready:
+                    # The board may already be moving even though its ACK never arrived.
+                    self.write(f"STOP,{self.session}")
                 self.fail("스케치 응답 시간 초과. 다시 연결하세요.")
                 return
             data = self.device.read(512)
@@ -207,6 +252,7 @@ class ManualControl:
         self.link = link
         self.clock = clock
         self.keys = set()
+        self.blocked_keys = set()
         self.lock_requested = False
         self.needs_hold = False
         self.goal = None
@@ -221,13 +267,19 @@ class ManualControl:
         return self.link.arm()
 
     def stop(self):
+        self.blocked_keys.update(self.keys)
         self.keys.clear()
         self.goal = None
         self.lock_requested = True
         self.link.interrupt_motion()
 
+    def can_press(self, key):
+        if not self.link.armed or self.lock_requested:
+            self.blocked_keys.add(key)
+        return key not in self.blocked_keys
+
     def press(self, key):
-        if self.link.armed and not self.lock_requested:
+        if self.can_press(key):
             if self.goal is not None:
                 self.goal = None
                 self.needs_hold = True
@@ -240,12 +292,14 @@ class ManualControl:
                 self.link.interrupt_motion()
 
     def release(self, key):
+        self.blocked_keys.discard(key)
         if key in self.keys:
             self.keys.remove(key)
             self.needs_hold = True
             self.link.interrupt_motion()
 
     def release_all(self):
+        self.blocked_keys.update(self.keys)
         if self.keys:
             self.keys.clear()
             self.needs_hold = True
@@ -300,6 +354,8 @@ class ManualControl:
 
 
 class Servo0Window:
+    direction_keys = ("a", "d", "left", "right")
+    firmware_confirmation = ""
     link_class = Servo0Link
     control_class = ManualControl
     title = "0번 모터 수동 조작"
@@ -324,6 +380,8 @@ class Servo0Window:
             self.window.geometry("580x500")
         self.link = None
         self.control = None
+        self.init_request = None
+        self.release_jobs = {}
         try:
             from serial.tools.list_ports import comports
 
@@ -344,7 +402,8 @@ class Servo0Window:
         ttk.Label(body, text=self.heading, wraplength=wraplength).pack(anchor="w")
         ttk.Checkbutton(
             body,
-            text=(
+            text=self.firmware_confirmation
+            or (
                 f"{self.sketch_name} 업로드 확인"
                 if embedded
                 else f"안전 스케치 {self.sketch_name}를 Uno에 업로드했습니다."
@@ -448,20 +507,43 @@ class Servo0Window:
         self.link = self.link_class(device)
         self.control = self.control_class(self.link)
         self.reported_fault = False
+        self.safe_firmware.set(False)
         self.status.set("스케치 재시작 및 상태 확인 중")
 
-    def initialize(self):
+    def ask_initial_value(self, title, prompt, minimum, maximum):
         from tkinter import simpledialog
 
+        link = self.link
+        if getattr(self, "init_request", None) is not None:
+            return None
+        request = self.init_request = object()
+        try:
+            value = simpledialog.askinteger(
+                title, prompt, minvalue=minimum, maxvalue=maximum, parent=self.window
+            )
+            if (
+                self.init_request is request
+                and self.link is link
+                and link.ready
+                and not link.armed
+                and not link.pending
+                and not self.control.lock_requested
+            ):
+                return value
+            return None
+        finally:
+            if self.init_request is request:
+                self.init_request = None
+
+    def initialize(self):
         if self.link is None or not self.link.ready or self.link.ticks is not None:
             self.notice.set("이전 PWM이 없는 연결 상태에서 초기 출력을 설정하세요.")
             return
-        angle = simpledialog.askinteger(
+        angle = self.ask_initial_value(
             "초기 출력",
             "0~180 명령값을 직접 선택하세요. 현재 위치와 다르면 즉시 움직일 수 있습니다.",
-            minvalue=0,
-            maxvalue=180,
-            parent=self.window,
+            0,
+            180,
         )
         if angle is not None:
             try:
@@ -472,8 +554,9 @@ class Servo0Window:
 
     def arm(self):
         try:
+            self.block_preheld_keys()
             if self.control is not None and self.control.arm():
-                self.notice.set("")
+                self.notice.set("이미 누른 키는 한 번 놓고 다시 누르세요.")
                 self.pad.focus_set()
             else:
                 self.notice.set("장치 상태와 이전 명령 응답을 확인하세요.")
@@ -481,6 +564,7 @@ class Servo0Window:
             self.notice.set(str(exc))
 
     def stop(self):
+        self.init_request = None
         if self.control is not None:
             self.control.stop()
 
@@ -493,12 +577,17 @@ class Servo0Window:
 
     def check_focus(self):
         import tkinter as tk
+        from tkinter import simpledialog
 
         if getattr(self, "closed", False):
             return
 
         try:
             focus = self.window.focus_get()
+            if getattr(self, "init_request", None) is not None and focus is not None:
+                top = focus.winfo_toplevel()
+                if isinstance(top, simpledialog.Dialog) and top.master is self.window:
+                    return
             if focus is not None and focus.winfo_toplevel() == self.window:
                 if not self.embedded:
                     return
@@ -514,12 +603,37 @@ class Servo0Window:
         key = event.keysym.lower()
         if key in {"a", "d", "left", "right"} and not event.state & 0x0C:
             if self.control is not None:
+                self.cancel_key_release(key)
                 self.control.press(key)
             return "break"
 
     def release(self, event):
         if self.control is not None:
-            self.control.release(event.keysym.lower())
+            key = event.keysym.lower()
+            if key in self.control.blocked_keys and key not in self.release_jobs:
+                # X11 autorepeat can deliver a release immediately followed by the same press.
+                self.release_jobs[key] = self.pad.after_idle(
+                    self.finish_key_release, key, self.control
+                )
+            elif key not in self.control.blocked_keys:
+                self.control.release(key)
+
+    def finish_key_release(self, key, control):
+        self.release_jobs.pop(key, None)
+        if self.control is control:
+            control.release(key)
+
+    def cancel_key_release(self, key):
+        job = getattr(self, "release_jobs", {}).pop(key, None)
+        if job is not None:
+            self.pad.after_cancel(job)
+
+    def block_preheld_keys(self):
+        if self.control is None:
+            return
+        for key in held_direction_keys(self.direction_keys):
+            self.cancel_key_release(key)
+            self.control.blocked_keys.add(key)
 
     def move_to_number(self, _event=None):
         if self.control is None or not self.link.armed or self.control.lock_requested:
@@ -559,6 +673,8 @@ class Servo0Window:
         if self.closed:
             return
         self.stop()
+        for key in tuple(getattr(self, "release_jobs", {})):
+            self.cancel_key_release(key)
         if self.link is not None:
             if self.link.ready and self.link.armed and not self.link.pending:
                 self.link.disarm()
